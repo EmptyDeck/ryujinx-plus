@@ -1,0 +1,3616 @@
+diff --git a/src/Ryujinx.Common/SystemInterop/WindowsMultimediaTimerResolution.cs b/src/Ryujinx.Common/SystemInterop/WindowsMultimediaTimerResolution.cs
+index 0fbce37..a33fc1a 100644
+--- a/src/Ryujinx.Common/SystemInterop/WindowsMultimediaTimerResolution.cs
++++ b/src/Ryujinx.Common/SystemInterop/WindowsMultimediaTimerResolution.cs
+@@ -28,6 +28,41 @@ namespace Ryujinx.Common.SystemInterop
+         [LibraryImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+         private static partial uint TimeEndPeriod(uint uMilliseconds);
+ 
++        [StructLayout(LayoutKind.Sequential)]
++        private struct ProcessPowerThrottlingState
++        {
++            public uint Version;
++            public uint ControlMask;
++            public uint StateMask;
++        }
++
++        private const int ProcessPowerThrottling = 4;
++        private const uint PowerThrottlingExecutionSpeed = 0x1;
++        private const uint PowerThrottlingIgnoreTimerResolution = 0x4;
++
++        [LibraryImport("kernel32.dll", EntryPoint = "SetProcessInformation", SetLastError = true)]
++        [return: MarshalAs(UnmanagedType.Bool)]
++        private static partial bool SetProcessInformation(nint process, int informationClass, ref ProcessPowerThrottlingState information, uint size);
++
++        /// <summary>
++        /// Windows 11 ignores the requested timer resolution, and might reduce the CPU speed, when all windows
++        /// of the process are hidden behind others. That makes the emulation very slow, so opt out of it.
++        /// </summary>
++        private static void DisablePowerThrottling()
++        {
++            ProcessPowerThrottlingState state = new()
++            {
++                Version = 1,
++                ControlMask = PowerThrottlingExecutionSpeed | PowerThrottlingIgnoreTimerResolution,
++                StateMask = 0,
++            };
++
++            if (!SetProcessInformation(-1, ProcessPowerThrottling, ref state, (uint)Unsafe.SizeOf<ProcessPowerThrottlingState>()))
++            {
++                Logger.Notice.Print(LogClass.Application, $"Failed to disable power throttling, error: {Marshal.GetLastPInvokeError()}");
++            }
++        }
++
+         private uint _targetResolutionInMilliseconds;
+         private bool _isActive;
+ 
+@@ -39,6 +74,7 @@ namespace Ryujinx.Common.SystemInterop
+         {
+             _targetResolutionInMilliseconds = targetResolutionInMilliseconds;
+ 
++            DisablePowerThrottling();
+             EnsureResolutionSupport();
+             Activate();
+         }
+diff --git a/src/Ryujinx.Graphics.GAL/Capabilities.cs b/src/Ryujinx.Graphics.GAL/Capabilities.cs
+index 4271c3d..da8761f 100644
+--- a/src/Ryujinx.Graphics.GAL/Capabilities.cs
++++ b/src/Ryujinx.Graphics.GAL/Capabilities.cs
+@@ -50,6 +50,7 @@ namespace Ryujinx.Graphics.GAL
+         public readonly bool SupportsViewportMask;
+         public readonly bool SupportsViewportSwizzle;
+         public readonly bool SupportsIndirectParameters;
++        public readonly bool SupportsCounterConditionalRendering;
+         public readonly bool SupportsDepthClipControl;
+ 
+         public readonly int UniformBufferSetIndex;
+@@ -119,6 +120,7 @@ namespace Ryujinx.Graphics.GAL
+             bool supportsViewportMask,
+             bool supportsViewportSwizzle,
+             bool supportsIndirectParameters,
++            bool supportsCounterConditionalRendering,
+             bool supportsDepthClipControl,
+             int uniformBufferSetIndex,
+             int storageBufferSetIndex,
+@@ -182,6 +184,7 @@ namespace Ryujinx.Graphics.GAL
+             SupportsViewportMask = supportsViewportMask;
+             SupportsViewportSwizzle = supportsViewportSwizzle;
+             SupportsIndirectParameters = supportsIndirectParameters;
++            SupportsCounterConditionalRendering = supportsCounterConditionalRendering;
+             SupportsDepthClipControl = supportsDepthClipControl;
+             UniformBufferSetIndex = uniformBufferSetIndex;
+             StorageBufferSetIndex = storageBufferSetIndex;
+diff --git a/src/Ryujinx.Graphics.GAL/ITexture.cs b/src/Ryujinx.Graphics.GAL/ITexture.cs
+index 2aa4053..4190c7f 100644
+--- a/src/Ryujinx.Graphics.GAL/ITexture.cs
++++ b/src/Ryujinx.Graphics.GAL/ITexture.cs
+@@ -12,6 +12,17 @@ namespace Ryujinx.Graphics.GAL
+         void CopyTo(ITexture destination, Extents2D srcRegion, Extents2D dstRegion, bool linearFilter);
+         void CopyTo(BufferRange range, int layer, int level, int stride);
+ 
++        /// <summary>
++        /// Copies a region of a single layer and level of the texture into a buffer.
++        /// Only supported for uncompressed 2D textures without a stencil component.
++        /// </summary>
++        /// <param name="range">Buffer range where the data will be written</param>
++        /// <param name="layer">Layer to copy from</param>
++        /// <param name="level">Level to copy from</param>
++        /// <param name="region">Region of the texture to copy, in texels</param>
++        /// <param name="stride">Stride of the data on the buffer, in bytes. Must be a multiple of the texel size</param>
++        void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride);
++
+         ITexture CreateView(TextureCreateInfo info, int firstLayer, int firstLevel);
+ 
+         PinnedSpan<byte> GetData();
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/BufferMap.cs b/src/Ryujinx.Graphics.GAL/Multithreading/BufferMap.cs
+index 5e273d4..8bdcaea 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/BufferMap.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/BufferMap.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Runtime.CompilerServices;
+ using System.Threading;
+@@ -15,7 +16,8 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+     {
+         private ulong _bufferHandle = 0;
+ 
+-        private readonly Dictionary<BufferHandle, BufferHandle> _bufferMap = new();
++        // Reads happen several times per draw, so they must not take a lock.
++        private readonly ConcurrentDictionary<BufferHandle, BufferHandle> _bufferMap = new();
+         private readonly HashSet<BufferHandle> _inFlight = [];
+         private readonly AutoResetEvent _inFlightChanged = new(false);
+ 
+@@ -35,10 +37,7 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+ 
+         internal void AssignBuffer(BufferHandle threadedHandle, BufferHandle realHandle)
+         {
+-            lock (_bufferMap)
+-            {
+-                _bufferMap[threadedHandle] = realHandle;
+-            }
++            _bufferMap[threadedHandle] = realHandle;
+ 
+             lock (_inFlight)
+             {
+@@ -50,10 +49,7 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+ 
+         internal void UnassignBuffer(BufferHandle threadedHandle)
+         {
+-            lock (_bufferMap)
+-            {
+-                _bufferMap.Remove(threadedHandle);
+-            }
++            _bufferMap.TryRemove(threadedHandle, out _);
+         }
+ 
+         internal BufferHandle MapBuffer(BufferHandle handle)
+@@ -62,27 +58,21 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+             // Threaded buffers are returned on creation as the buffer
+             // isn't actually created until the queue runs the command.
+ 
+-            lock (_bufferMap)
++            if (!_bufferMap.TryGetValue(handle, out BufferHandle result))
+             {
+-                if (!_bufferMap.TryGetValue(handle, out BufferHandle result))
+-                {
+-                    result = BufferHandle.Null;
+-                }
+-
+-                return result;
++                result = BufferHandle.Null;
+             }
++
++            return result;
+         }
+ 
+         internal BufferHandle MapBufferBlocking(BufferHandle handle)
+         {
+             // Blocks until the handle is available.
+ 
+-            lock (_bufferMap)
++            if (_bufferMap.TryGetValue(handle, out BufferHandle result))
+             {
+-                if (_bufferMap.TryGetValue(handle, out BufferHandle result))
+-                {
+-                    return result;
+-                }
++                return result;
+             }
+ 
+             bool signal = false;
+@@ -119,19 +109,16 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+         {
+             // Rewrite the buffer ranges to point to the mapped handles.
+ 
+-            lock (_bufferMap)
++            for (int i = 0; i < ranges.Length; i++)
+             {
+-                for (int i = 0; i < ranges.Length; i++)
+-                {
+-                    ref BufferRange range = ref ranges[i];
+-
+-                    if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
+-                    {
+-                        result = BufferHandle.Null;
+-                    }
++                ref BufferRange range = ref ranges[i];
+ 
+-                    range = new BufferRange(result, range.Offset, range.Size, range.Write);
++                if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
++                {
++                    result = BufferHandle.Null;
+                 }
++
++                range = new BufferRange(result, range.Offset, range.Size, range.Write);
+             }
+ 
+             return ranges;
+@@ -141,20 +128,17 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+         {
+             // Rewrite the buffer ranges to point to the mapped handles.
+ 
+-            lock (_bufferMap)
++            for (int i = 0; i < ranges.Length; i++)
+             {
+-                for (int i = 0; i < ranges.Length; i++)
+-                {
+-                    ref BufferAssignment assignment = ref ranges[i];
+-                    BufferRange range = assignment.Range;
++                ref BufferAssignment assignment = ref ranges[i];
++                BufferRange range = assignment.Range;
+ 
+-                    if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
+-                    {
+-                        result = BufferHandle.Null;
+-                    }
+-
+-                    assignment = new BufferAssignment(ranges[i].Binding, new BufferRange(result, range.Offset, range.Size, range.Write));
++                if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
++                {
++                    result = BufferHandle.Null;
+                 }
++
++                assignment = new BufferAssignment(ranges[i].Binding, new BufferRange(result, range.Offset, range.Size, range.Write));
+             }
+ 
+             return ranges;
+@@ -164,21 +148,18 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+         {
+             // Rewrite the buffer ranges to point to the mapped handles.
+ 
+-            lock (_bufferMap)
++            for (int i = 0; i < ranges.Length; i++)
+             {
+-                for (int i = 0; i < ranges.Length; i++)
+-                {
+-                    BufferRange range = ranges[i].Buffer;
++                BufferRange range = ranges[i].Buffer;
+ 
+-                    if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
+-                    {
+-                        result = BufferHandle.Null;
+-                    }
++                if (!_bufferMap.TryGetValue(range.Handle, out BufferHandle result))
++                {
++                    result = BufferHandle.Null;
++                }
+ 
+-                    range = new BufferRange(result, range.Offset, range.Size, range.Write);
++                range = new BufferRange(result, range.Offset, range.Size, range.Write);
+ 
+-                    ranges[i] = new VertexBufferDescriptor(range, ranges[i].Stride, ranges[i].Divisor);
+-                }
++                ranges[i] = new VertexBufferDescriptor(range, ranges[i].Stride, ranges[i].Divisor);
+             }
+ 
+             return ranges;
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/CommandHelper.cs b/src/Ryujinx.Graphics.GAL/Multithreading/CommandHelper.cs
+index a1e6db9..41f168a 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/CommandHelper.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/CommandHelper.cs
+@@ -79,6 +79,7 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+             Register<TextureCopyToScaledCommand>(CommandType.TextureCopyToScaled);
+             Register<TextureCopyToSliceCommand>(CommandType.TextureCopyToSlice);
+             Register<TextureCopyToBufferCommand>(CommandType.TextureCopyToBuffer);
++            Register<TextureCopyRegionToBufferCommand>(CommandType.TextureCopyRegionToBuffer);
+             Register<TextureCreateViewCommand>(CommandType.TextureCreateView);
+             Register<TextureGetDataCommand>(CommandType.TextureGetData);
+             Register<TextureGetDataSliceCommand>(CommandType.TextureGetDataSlice);
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/CommandType.cs b/src/Ryujinx.Graphics.GAL/Multithreading/CommandType.cs
+index 348c8e4..4bfe2ee 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/CommandType.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/CommandType.cs
+@@ -37,6 +37,7 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+ 
+         TextureCopyTo,
+         TextureCopyToBuffer,
++        TextureCopyRegionToBuffer,
+         TextureCopyToScaled,
+         TextureCopyToSlice,
+         TextureCreateView,
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/Commands/Texture/TextureCopyRegionToBufferCommand.cs b/src/Ryujinx.Graphics.GAL/Multithreading/Commands/Texture/TextureCopyRegionToBufferCommand.cs
+new file mode 100644
+index 0000000..db34c1d
+--- /dev/null
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/Commands/Texture/TextureCopyRegionToBufferCommand.cs
+@@ -0,0 +1,31 @@
++using Ryujinx.Graphics.GAL.Multithreading.Model;
++using Ryujinx.Graphics.GAL.Multithreading.Resources;
++
++namespace Ryujinx.Graphics.GAL.Multithreading.Commands.Texture
++{
++    struct TextureCopyRegionToBufferCommand : IGALCommand, IGALCommand<TextureCopyRegionToBufferCommand>
++    {
++        public readonly CommandType CommandType => CommandType.TextureCopyRegionToBuffer;
++        private TableRef<ThreadedTexture> _texture;
++        private BufferRange _range;
++        private int _layer;
++        private int _level;
++        private Rectangle<int> _region;
++        private int _stride;
++
++        public void Set(TableRef<ThreadedTexture> texture, BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            _texture = texture;
++            _range = range;
++            _layer = layer;
++            _level = level;
++            _region = region;
++            _stride = stride;
++        }
++
++        public static void Run(ref TextureCopyRegionToBufferCommand command, ThreadedRenderer threaded, IRenderer renderer)
++        {
++            command._texture.Get(threaded).Base.CopyTo(threaded.Buffers.MapBufferRange(command._range), command._layer, command._level, command._region, command._stride);
++        }
++    }
++}
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedCounterEvent.cs b/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedCounterEvent.cs
+index 557c2ae..ac6c248 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedCounterEvent.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedCounterEvent.cs
+@@ -13,15 +13,17 @@ namespace Ryujinx.Graphics.GAL.Multithreading.Resources
+ 
+         public CounterType Type { get; }
+         public bool ClearCounter { get; }
++        public ulong Sequence { get; }
+ 
+         private bool _reserved;
+         private int _createLock;
+ 
+-        public ThreadedCounterEvent(ThreadedRenderer renderer, CounterType type, bool clearCounter)
++        public ThreadedCounterEvent(ThreadedRenderer renderer, CounterType type, bool clearCounter, ulong sequence)
+         {
+             _renderer = renderer;
+             Type = type;
+             ClearCounter = clearCounter;
++            Sequence = sequence;
+         }
+ 
+         private TableRef<T> Ref<T>(T reference)
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedTexture.cs b/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedTexture.cs
+index e33b587..e9de5b2 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedTexture.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/Resources/ThreadedTexture.cs
+@@ -110,6 +110,12 @@ namespace Ryujinx.Graphics.GAL.Multithreading.Resources
+             _renderer.QueueCommand();
+         }
+ 
++        public unsafe void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            _renderer.New<TextureCopyRegionToBufferCommand>()->Set(Ref(this), range, layer, level, region, stride);
++            _renderer.QueueCommand();
++        }
++
+         /// <inheritdoc/>
+         public unsafe void SetData(MemoryOwner<byte> data)
+         {
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedPipeline.cs b/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedPipeline.cs
+index 6873574..cc31c70 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedPipeline.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedPipeline.cs
+@@ -385,6 +385,23 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+ 
+         public unsafe bool TryHostConditionalRendering(ICounterEvent value, ICounterEvent compare, bool isEqual)
+         {
++            if (_renderer.SupportsCounterConditionalRendering &&
++                value is ThreadedCounterEvent a && compare is ThreadedCounterEvent b &&
++                a.Type == CounterType.SamplesPassed && b.Type == CounterType.SamplesPassed)
++            {
++                // If one counter was reported right after the other, without a reset between them, then the difference
++                // of the two values is just the number of samples counted by the last query. The host can check that on its own.
++                ThreadedCounterEvent last = a.Sequence > b.Sequence ? a : b;
++                ThreadedCounterEvent first = a.Sequence > b.Sequence ? b : a;
++
++                if (last.Sequence == first.Sequence + 1 && !last.ClearCounter && last.ReserveForHostAccess())
++                {
++                    _renderer.New<TryHostConditionalRenderingFlushCommand>()->Set(Ref(a), Ref(b), isEqual);
++                    _renderer.QueueCommand();
++                    return true;
++                }
++            }
++
+             _renderer.New<TryHostConditionalRenderingFlushCommand>()->Set(Ref(value as ThreadedCounterEvent), Ref(compare as ThreadedCounterEvent), isEqual);
+             _renderer.QueueCommand();
+             return false;
+diff --git a/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs b/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs
+index 42a0bd9..e2b5239 100644
+--- a/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs
++++ b/src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs
+@@ -41,6 +41,9 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+         private readonly AutoResetEvent _interruptRun;
+ 
+         private bool _lastSampleCounterClear = true;
++        private ulong _sampleCounterSequence;
++
++        internal bool SupportsCounterConditionalRendering { get; private set; }
+ 
+         private readonly byte[] _commandQueue;
+         private readonly object[] _refQueue;
+@@ -394,6 +397,8 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+             New<GetCapabilitiesCommand>()->Set(Ref(box));
+             InvokeCommand();
+ 
++            SupportsCounterConditionalRendering = box.Result.SupportsCounterConditionalRendering;
++
+             return box.Result;
+         }
+ 
+@@ -437,7 +442,7 @@ namespace Ryujinx.Graphics.GAL.Multithreading
+ 
+         public unsafe ICounterEvent ReportCounter(CounterType type, EventHandler<ulong> resultHandler, float divisor, bool hostReserved)
+         {
+-            ThreadedCounterEvent evt = new(this, type, _lastSampleCounterClear);
++            ThreadedCounterEvent evt = new(this, type, _lastSampleCounterClear, type == CounterType.SamplesPassed ? ++_sampleCounterSequence : 0);
+             New<ReportCounterCommand>()->Set(Ref(evt), type, Ref(resultHandler), divisor, hostReserved);
+             QueueCommand();
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs b/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
+index bb3cdaa..c2ecb2a 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Dma/DmaClass.cs
+@@ -1,6 +1,7 @@
+ using Ryujinx.Common;
+ using Ryujinx.Common.Memory;
+ using Ryujinx.Graphics.Device;
++using Ryujinx.Graphics.GAL;
+ using Ryujinx.Graphics.Gpu.Engine.Threed;
+ using Ryujinx.Graphics.Gpu.Memory;
+ using Ryujinx.Graphics.Texture;
+@@ -230,6 +231,73 @@ namespace Ryujinx.Graphics.Gpu.Engine.Dma
+             }
+         }
+ 
++        /// <summary>
++        /// Tries to copy a small region of a texture that was rendered by the GPU into linear memory, without leaving the GPU.
++        /// Games use this to read a few pixels of a render target, flushing the entire texture for that would stall the GPU.
++        /// </summary>
++        /// <param name="memoryManager">GPU memory manager where the textures are mapped</param>
++        /// <param name="src">Source texture</param>
++        /// <param name="srcGpuVa">GPU virtual address of the source texture</param>
++        /// <param name="dstGpuVa">GPU virtual address of the destination</param>
++        /// <param name="bpp">Bytes per element of the copy</param>
++        /// <param name="dstStride">Stride of the destination in bytes</param>
++        /// <param name="xCount">Number of elements to copy per line</param>
++        /// <param name="yCount">Number of lines to copy</param>
++        /// <returns>True if the copy was performed, false otherwise</returns>
++        private static bool TryCopyTextureRegionToBuffer(
++            MemoryManager memoryManager,
++            DmaTexture src,
++            ulong srcGpuVa,
++            ulong dstGpuVa,
++            int bpp,
++            int dstStride,
++            int xCount,
++            int yCount)
++        {
++            const int MaxLines = 64;
++
++            if (yCount <= 0 || yCount > MaxLines || src.Depth > 1 || src.RegionZ != 0)
++            {
++                return false;
++            }
++
++            Image.Texture source = memoryManager.Physical.TextureCache.FindModifiedTextureForRegionCopy(
++                memoryManager,
++                srcGpuVa,
++                BitUtils.AlignUp(src.Width * bpp, Constants.GobAlignment),
++                src.Height,
++                src.MemoryLayout.UnpackGobBlocksInY(),
++                src.MemoryLayout.UnpackGobBlocksInZ());
++
++            if (source == null)
++            {
++                return false;
++            }
++
++            int texelSize = source.Info.FormatInfo.BytesPerPixel;
++            int x = src.RegionX * bpp;
++            int lineSize = xCount * bpp;
++
++            // The stride does not matter for a single line.
++            int stride = yCount == 1 ? lineSize : dstStride;
++
++            if (x % texelSize != 0 || lineSize % texelSize != 0 || stride % texelSize != 0 || stride < lineSize)
++            {
++                return false;
++            }
++
++            Rectangle<int> region = new(x / texelSize, src.RegionY, lineSize / texelSize, yCount);
++
++            if (region.X + region.Width > source.Info.Width || region.Y + region.Height > source.Info.Height)
++            {
++                return false;
++            }
++
++            source.SynchronizeMemory();
++
++            return memoryManager.Physical.BufferCache.TryCopyTextureRegion(memoryManager, source, region, dstGpuVa, stride);
++        }
++
+         /// <summary>
+         /// Releases a semaphore for a given LaunchDma method call.
+         /// </summary>
+@@ -399,6 +467,14 @@ namespace Ryujinx.Graphics.Gpu.Engine.Dma
+                     }
+                 }
+ 
++                if (isIdentityRemap &&
++                    launchParams.SrcMemoryLayout == DmaLaunchMemoryLayout.BlockLinear &&
++                    launchParams.DstMemoryLayout == DmaLaunchMemoryLayout.Linear &&
++                    TryCopyTextureRegionToBuffer(memoryManager, src, srcGpuVa, dstGpuVa, srcBpp, dstStride, xCount, yCount))
++                {
++                    return;
++                }
++
+                 ReadOnlySpan<byte> srcSpan = memoryManager.GetSpan(srcGpuVa + (ulong)srcBaseOffset, srcSize, true);
+ 
+                 // Try to set the texture data directly,
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawManager.cs b/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawManager.cs
+index d9218e5..a70e44f 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawManager.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawManager.cs
+@@ -3,6 +3,7 @@ using Ryujinx.Graphics.Gpu.Engine.Threed.ComputeDraw;
+ using Ryujinx.Graphics.Gpu.Engine.Types;
+ using Ryujinx.Graphics.Gpu.Image;
+ using Ryujinx.Graphics.Gpu.Memory;
++using Ryujinx.Graphics.Shader;
+ using Ryujinx.Memory.Range;
+ using System;
+ 
+@@ -566,6 +567,43 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+             }
+         }
+ 
++        /// <summary>
++        /// Writes constants to a list of addresses, on behalf of a vertex shader that does the same.
++        /// </summary>
++        /// <param name="engine">3D engine where this method is being called</param>
++        /// <param name="firstVertex">First vertex of the draw, which is the first entry of the address list</param>
++        /// <param name="count">Number of vertices of the draw, which is the number of entries of the address list</param>
++        private void PerformPointerStores(ThreedClass engine, int firstVertex, int count)
++        {
++            MemoryManager memoryManager = _channel.MemoryManager;
++
++            foreach (PointerStoreDescriptor store in _drawState.VsPointerStores)
++            {
++                ulong descriptorAddress = _channel.BufferManager.GetGraphicsUniformBufferAddress(0, store.SbCbSlot) + (ulong)store.SbCbOffset * 4;
++                ulong listGpuVa = memoryManager.Physical.Read<ulong>(descriptorAddress);
++
++                for (int index = 0; index < count; index++)
++                {
++                    ulong entryGpuVa = listGpuVa + (ulong)((long)(firstVertex + index) * store.Stride + store.ListOffset);
++
++                    if (!memoryManager.IsMapped(entryGpuVa))
++                    {
++                        break;
++                    }
++
++                    ulong targetGpuVa = memoryManager.Read<ulong>(entryGpuVa, true) + (ulong)(long)store.StoreOffset;
++
++                    if (memoryManager.IsMapped(targetGpuVa))
++                    {
++                        memoryManager.Physical.BufferCache.ClearBuffer(memoryManager, targetGpuVa, sizeof(uint), store.Value);
++                    }
++                }
++            }
++
++            // New buffers might have been created, which can replace the ones that are currently bound.
++            engine.UpdateState();
++        }
++
+         /// <summary>
+         /// Performs a indexed or non-indexed draw.
+         /// </summary>
+@@ -590,6 +628,11 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+                 _channel.BufferManager.SetInstancedDrawVertexCount(count);
+             }
+ 
++            if (_drawState.VsPointerStores != null && !indexed)
++            {
++                PerformPointerStores(engine, firstVertex, count);
++            }
++
+             if (_drawState.VertexAsCompute != null)
+             {
+                 _vtgAsCompute.DrawAsCompute(
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawState.cs b/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawState.cs
+index 03b5e3f..dc981b0 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawState.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Threed/DrawState.cs
+@@ -1,5 +1,7 @@
+ using Ryujinx.Graphics.GAL;
+ using Ryujinx.Graphics.Gpu.Shader;
++using Ryujinx.Graphics.Shader;
++using System.Collections.ObjectModel;
+ 
+ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+ {
+@@ -48,6 +50,11 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+         /// </summary>
+         public bool VsUsesInstanceId;
+ 
++        /// <summary>
++        /// Constants that the current vertex shader writes on addresses read from memory, or null if there are none.
++        /// </summary>
++        public ReadOnlyCollection<PointerStoreDescriptor> VsPointerStores;
++
+         /// <summary>
+         /// Indicates if any of the currently used vertex buffers is instanced.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Threed/SemaphoreUpdater.cs b/src/Ryujinx.Graphics.Gpu/Engine/Threed/SemaphoreUpdater.cs
+index a9a96d5..7b627cb 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Threed/SemaphoreUpdater.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Threed/SemaphoreUpdater.cs
+@@ -70,6 +70,9 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+         private readonly GpuChannel _channel;
+         private readonly DeviceStateWithShadow<ThreedClassState> _state;
+ 
++        private readonly System.Threading.Lock _counterLock = new();
++        private ulong _pendingSamplesPassed;
++
+         /// <summary>
+         /// Creates a new instance of the semaphore updater.
+         /// </summary>
+@@ -165,9 +168,35 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+                     Timestamp = ticks,
+                 };
+ 
+-                if (counter?.Invalid != true)
++                lock (_counterLock)
++                {
++                    if (counter?.Invalid != true)
++                    {
++                        _channel.MemoryManager.Write(gpuVa, counterData);
++                    }
++                }
++            }
++
++            lock (_counterLock)
++            {
++                // If there is still a pending counter for the same address, its result is outdated and must not be written.
++                ICounterEvent previous = _channel.MemoryManager.CounterCache.FindEvent(gpuVa);
++
++                previous?.Invalid = true;
++
++                if (type == ReportCounterType.SamplesPassed)
+                 {
+-                    _channel.MemoryManager.Write(gpuVa, counterData);
++                    // Guest fences are signaled before the host GPU finishes, so the guest might read the counter before
++                    // the result is available. Games use this for occlusion culling, and a old value of zero would make
++                    // visible objects disappear for one frame. Assume that everything is visible until we have the result.
++                    // The value always increases, to ensure that the difference between two counters is never zero.
++                    _pendingSamplesPassed = (_pendingSamplesPassed + 0x10000) & 0x3fffffff;
++
++                    _channel.MemoryManager.Write(gpuVa, new CounterData
++                    {
++                        Counter = _pendingSamplesPassed | 0x40000000,
++                        Timestamp = ticks,
++                    });
+                 }
+             }
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs b/src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs
+index 4f2f016..3eadf05 100644
+--- a/src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs
++++ b/src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs
+@@ -1479,6 +1479,7 @@ namespace Ryujinx.Graphics.Gpu.Engine.Threed
+             byte oldVsClipDistancesWritten = _vsClipDistancesWritten;
+ 
+             _drawState.VsUsesInstanceId = gs.Shaders[1]?.Info.UsesInstanceId ?? false;
++            _drawState.VsPointerStores = gs.Shaders[1]?.Info.PointerStores is { Count: > 0 } pointerStores ? pointerStores : null;
+             _vsUsesDrawParameters = gs.Shaders[1]?.Info.UsesDrawParameters ?? false;
+             _vsClipDistancesWritten = gs.Shaders[1]?.Info.ClipDistancesWritten ?? 0;
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs b/src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs
+index 03c9313..4b92f3e 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs
+@@ -249,13 +249,25 @@ namespace Ryujinx.Graphics.Gpu.Image
+ 
+                 if (!texture.ShortCacheEntry.IsAutoDelete)
+                 {
+-                    _shortCacheLookup.Remove(texture.ShortCacheEntry.Descriptor);
++                    RemoveShortCacheLookup(texture.ShortCacheEntry);
+                 }
+ 
+                 texture.ShortCacheEntry = null;
+             }
+         }
+ 
++        /// <summary>
++        /// Removes the lookup of an entry, unless a newer entry with the same descriptor replaced it.
++        /// </summary>
++        /// <param name="entry">Entry being removed from the short cache</param>
++        private void RemoveShortCacheLookup(ShortTextureCacheEntry entry)
++        {
++            if (_shortCacheLookup.TryGetValue(entry.Descriptor, out ShortTextureCacheEntry current) && current == entry)
++            {
++                _shortCacheLookup.Remove(entry.Descriptor);
++            }
++        }
++
+         /// <summary>
+         /// Adds a texture to the short duration cache.
+         /// It starts in the builder set, and it is moved into the deletion set on next process.
+@@ -267,7 +279,9 @@ namespace Ryujinx.Graphics.Gpu.Image
+             ShortTextureCacheEntry entry = new(descriptor, texture);
+ 
+             _shortCacheBuilder.Add(entry);
+-            _shortCacheLookup.Add(entry.Descriptor, entry);
++            
++            // Two different textures can have the same descriptor. The most recent one replaces the older one.
++            _shortCacheLookup[entry.Descriptor] = entry;
+ 
+             texture.ShortCacheEntry = entry;
+ 
+@@ -311,7 +325,7 @@ namespace Ryujinx.Graphics.Gpu.Image
+                 }
+                 else
+                 {
+-                    _shortCacheLookup.Remove(entry.Descriptor);
++                    RemoveShortCacheLookup(entry);
+                 }
+ 
+                 entry.Texture.ShortCacheEntry = null;
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/Pool.cs b/src/Ryujinx.Graphics.Gpu/Image/Pool.cs
+index 3cc65a9..12fe030 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/Pool.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/Pool.cs
+@@ -104,6 +104,17 @@ namespace Ryujinx.Graphics.Gpu.Image
+             return ref MemoryMarshal.Cast<byte, T2>(PhysicalMemory.GetSpan(address, DescriptorSize))[0];
+         }
+ 
++        /// <summary>
++        /// Gets a span with a range of descriptors of the pool.
++        /// </summary>
++        /// <param name="start">ID of the first descriptor</param>
++        /// <param name="count">Number of descriptors</param>
++        /// <returns>Span with the descriptors</returns>
++        public ReadOnlySpan<T2> GetDescriptorSpan(int start, int count)
++        {
++            return MemoryMarshal.Cast<byte, T2>(PhysicalMemory.GetSpan(Address + (ulong)start * DescriptorSize, count * DescriptorSize));
++        }
++
+         /// <summary>
+         /// Gets the GPU resource with the given ID.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/Texture.cs b/src/Ryujinx.Graphics.Gpu/Image/Texture.cs
+index 05a316c..3d1d79e 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/Texture.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/Texture.cs
+@@ -11,6 +11,7 @@ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Linq;
+ using System.Numerics;
++using System.Threading;
+ 
+ namespace Ryujinx.Graphics.Gpu.Image
+ {
+@@ -604,6 +605,10 @@ namespace Ryujinx.Graphics.Gpu.Image
+ 
+             _dirty = false;
+ 
++            // The dirty flags of the group must not be read before the write above is visible to other threads.
++            // Otherwise, a dirty signal that happens at the same time might be lost.
++            Interlocked.MemoryBarrier();
++
+             if (_hasData)
+             {
+                 Group.SynchronizeMemory(this);
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsArrayCache.cs b/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsArrayCache.cs
+index fc3b64c..07c3502 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsArrayCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsArrayCache.cs
+@@ -299,6 +299,21 @@ namespace Ryujinx.Graphics.Gpu.Image
+                 }
+             }
+ 
++            /// <summary>
++            /// Buffer textures of the array by ID. Only used by texture arrays with a buffer target that comes from a pool.
++            /// </summary>
++            public readonly Dictionary<int, Texture> BufferTextures = [];
++
++            /// <summary>
++            /// IDs of buffer texture descriptors that had no valid texture on the last update.
++            /// </summary>
++            public readonly HashSet<int> InvalidBufferIds = [];
++
++            /// <summary>
++            /// Position on the texture pool modification log at the time of the last update.
++            /// </summary>
++            public long TexturePoolLogPosition;
++
+             /// <summary>
+             /// Clears all cached texture instances.
+             /// </summary>
+@@ -627,6 +642,13 @@ namespace Ryujinx.Graphics.Gpu.Image
+         /// <param name="bindingInfo">Array binding information</param>
+         private void UpdateFromPool(TexturePool texturePool, SamplerPool samplerPool, ShaderStage stage, bool isImage, in TextureBindingInfo bindingInfo)
+         {
++            if (!isImage && !bindingInfo.IsSamplerOnly && bindingInfo.Target == Target.TextureBuffer)
++            {
++                UpdateBufferTexturesFromPool(texturePool, samplerPool, stage, bindingInfo);
++
++                return;
++            }
++
+             CacheEntry entry = GetOrAddEntry(texturePool, samplerPool, bindingInfo, isImage, out bool isNewEntry);
+ 
+             bool isSampler = bindingInfo.IsSamplerOnly;
+@@ -735,6 +757,117 @@ namespace Ryujinx.Graphics.Gpu.Image
+             }
+         }
+ 
++        /// <summary>
++        /// Updates a buffer texture array binding and textures from a texture pool.
++        /// </summary>
++        /// <remarks>
++        /// Pools can have hundreds of thousands of descriptors and games might modify a few of them on every frame.
++        /// Because of that, only descriptors that were modified are checked again, and since the array
++        /// can only have buffer textures, descriptors for all other texture types are ignored.
++        /// </remarks>
++        /// <param name="texturePool">Texture pool</param>
++        /// <param name="samplerPool">Sampler pool</param>
++        /// <param name="stage">Shader stage where the array is used</param>
++        /// <param name="bindingInfo">Array binding information</param>
++        private void UpdateBufferTexturesFromPool(TexturePool texturePool, SamplerPool samplerPool, ShaderStage stage, in TextureBindingInfo bindingInfo)
++        {
++            CacheEntry entry = GetOrAddEntry(texturePool, samplerPool, bindingInfo, isImage: false, out bool isNewEntry);
++
++            bool poolModified = entry.TexturePoolModified();
++
++            if (isNewEntry || poolModified || !entry.ValidateTextures())
++            {
++                int length = Math.Min(texturePool.MaximumId + 1, bindingInfo.ArrayLength);
++                long logPosition = texturePool.ModifiedLogPosition;
++
++                HashSet<int> idsToCheck = [];
++
++                if (isNewEntry || !texturePool.HasModifiedRangesSince(entry.TexturePoolLogPosition))
++                {
++                    AddBufferTextureIds(idsToCheck, texturePool, 0, length);
++                }
++                else
++                {
++                    for (long position = entry.TexturePoolLogPosition; position < logPosition; position++)
++                    {
++                        (int start, int count) = texturePool.GetModifiedRange(position);
++
++                        AddBufferTextureIds(idsToCheck, texturePool, start, Math.Min(count, length - start));
++                    }
++
++                    // The memory might have been mapped since the last time.
++                    idsToCheck.UnionWith(entry.InvalidBufferIds);
++                }
++
++                entry.TexturePoolLogPosition = logPosition;
++
++                // Existing textures must be always checked, they might have been removed, replaced or deleted.
++                idsToCheck.UnionWith(entry.BufferTextures.Keys);
++
++                entry.Textures.Clear();
++                entry.InvalidBufferIds.Clear();
++
++                foreach (int id in idsToCheck)
++                {
++                    Texture texture = null;
++
++                    if (texturePool.GetDescriptorRef(id).UnpackTextureTarget() == TextureTarget.TextureBuffer)
++                    {
++                        texturePool.GetForBinding(id, bindingInfo.FormatInfo, out texture);
++
++                        if (texture == null)
++                        {
++                            entry.InvalidBufferIds.Add(id);
++                        }
++                    }
++
++                    ITexture hostTexture = texture?.GetTargetTexture(bindingInfo.Target);
++
++                    if (hostTexture != null)
++                    {
++                        entry.Textures[texture] = texture.InvalidatedSequence;
++                        entry.BufferTextures[id] = texture;
++
++                        // Ensure that the buffer texture is using the correct buffer as storage.
++                        // Buffers are frequently re-created to accommodate larger data, so we need to re-bind
++                        // to ensure we're not using a old buffer that was already deleted.
++                        _channel.BufferManager.SetBufferTextureStorage(stage, entry.TextureArray, hostTexture, texture.Range, bindingInfo, id);
++                    }
++                    else if (entry.BufferTextures.Remove(id))
++                    {
++                        entry.TextureArray.SetTextures(id, [null]);
++                    }
++                }
++            }
++
++            SetTextureArray(stage, bindingInfo, entry.TextureArray);
++        }
++
++        /// <summary>
++        /// Adds the IDs of all buffer texture descriptors inside a given range of the pool.
++        /// </summary>
++        /// <param name="ids">Set where the IDs will be added</param>
++        /// <param name="texturePool">Texture pool</param>
++        /// <param name="start">First ID of the range</param>
++        /// <param name="count">Number of IDs on the range</param>
++        private static void AddBufferTextureIds(HashSet<int> ids, TexturePool texturePool, int start, int count)
++        {
++            if (count <= 0)
++            {
++                return;
++            }
++
++            ReadOnlySpan<TextureDescriptor> descriptors = texturePool.GetDescriptorSpan(start, count);
++
++            for (int index = 0; index < descriptors.Length; index++)
++            {
++                if (descriptors[index].UnpackTextureTarget() == TextureTarget.TextureBuffer && descriptors[index].UnpackAddress() != 0)
++                {
++                    ids.Add(start + index);
++                }
++            }
++        }
++
+         /// <summary>
+         /// Updates a texture or image array bindings and textures from constant buffer handles.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/TextureCache.cs b/src/Ryujinx.Graphics.Gpu/Image/TextureCache.cs
+index 390d7c5..ba04ae1 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/TextureCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/TextureCache.cs
+@@ -1162,6 +1162,110 @@ namespace Ryujinx.Graphics.Gpu.Image
+             return _cache.FindShortCache(descriptor);
+         }
+ 
++        /// <summary>
++        /// Finds a texture that was modified by the GPU and has the given block linear layout, in order to copy a region of it on the GPU.
++        /// </summary>
++        /// <param name="memoryManager">GPU memory manager where the texture is mapped</param>
++        /// <param name="gpuVa">GPU virtual address of the texture</param>
++        /// <param name="widthInBytes">Aligned width of the texture in bytes</param>
++        /// <param name="height">Height of the texture</param>
++        /// <param name="gobBlocksInY">Amount of GOB blocks in the Y axis</param>
++        /// <param name="gobBlocksInZ">Amount of GOB blocks in the Z axis</param>
++        /// <returns>A matching texture, or null if there is no match, or if its data does not need to come from the GPU</returns>
++        public Texture FindModifiedTextureForRegionCopy(
++            MemoryManager memoryManager,
++            ulong gpuVa,
++            int widthInBytes,
++            int height,
++            int gobBlocksInY,
++            int gobBlocksInZ)
++        {
++            ulong address = memoryManager.Translate(gpuVa);
++
++            if (address == MemoryManager.PteUnmapped)
++            {
++                return null;
++            }
++
++            int count = FindOverlapsLocked(address);
++
++            Texture match = null;
++
++            for (int i = 0; i < count; i++)
++            {
++                Texture texture = _textureOverlaps[i];
++                TextureInfo info = texture.Info;
++
++                if (texture.Range.GetSubRange(0).Address != address ||
++                    info.Target is not (Target.Texture2D or Target.Texture2DArray) ||
++                    info.IsLinear ||
++                    info.FormatInfo.IsCompressed ||
++                    info.FormatInfo.Format.HasStencil ||
++                    info.GobBlocksInY != gobBlocksInY ||
++                    info.GobBlocksInZ != gobBlocksInZ ||
++                    info.Height != height ||
++                    BitUtils.AlignUp(info.Width * info.FormatInfo.BytesPerPixel, Constants.GobAlignment) != widthInBytes ||
++                    texture.ScaleFactor != 1f ||
++                    TextureCompatibility.ToHostCompatibleFormat(info, _context.Capabilities).Format != info.FormatInfo.Format)
++                {
++                    continue;
++                }
++
++                match = texture;
++                break;
++            }
++
++            if (match == null || !match.Group.IsModifiedByGpu(match))
++            {
++                return null;
++            }
++
++            for (int i = 0; i < count; i++)
++            {
++                if (_textureOverlaps[i].Group != match.Group)
++                {
++                    // Another texture might have newer data here, let the slow path decide.
++                    return null;
++                }
++            }
++
++            return match;
++        }
++
++        /// <summary>
++        /// Checks if any texture overlaps a given physical memory region.
++        /// </summary>
++        /// <param name="address">Start address of the region</param>
++        /// <param name="size">Size of the region</param>
++        /// <returns>True if there is at least one texture on the region, false otherwise</returns>
++        public bool HasOverlap(ulong address, ulong size)
++        {
++            _texturesLock.EnterReadLock();
++
++            try
++            {
++                return _textures.FindOverlaps(new MultiRange(address, size), ref _textureOverlaps) != 0;
++            }
++            finally
++            {
++                _texturesLock.ExitReadLock();
++            }
++        }
++
++        private int FindOverlapsLocked(ulong address)
++        {
++            _texturesLock.EnterReadLock();
++
++            try
++            {
++                return _textures.FindOverlaps(address, ref _textureOverlaps);
++            }
++            finally
++            {
++                _texturesLock.ExitReadLock();
++            }
++        }
++
+         /// <summary>
+         /// Tries to find an existing texture matching the given buffer copy destination. If none is found, returns null.
+         /// </summary>
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/TextureGroup.cs b/src/Ryujinx.Graphics.Gpu/Image/TextureGroup.cs
+index bfb4b83..cb6b61e 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/TextureGroup.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/TextureGroup.cs
+@@ -253,6 +253,29 @@ namespace Ryujinx.Graphics.Gpu.Image
+             }
+         }
+ 
++        /// <summary>
++        /// Checks if any part of a texture in this group was modified by the GPU, and not flushed yet.
++        /// </summary>
++        /// <param name="texture">The texture being checked</param>
++        /// <returns>True if the GPU has data that is newer than guest memory, false otherwise</returns>
++        public bool IsModifiedByGpu(Texture texture)
++        {
++            EvaluateRelevantHandles(texture, (baseHandle, regionCount, split, bound) =>
++            {
++                for (int i = 0; i < regionCount; i++)
++                {
++                    if (_handles[baseHandle + i].Modified)
++                    {
++                        return true;
++                    }
++                }
++
++                return false;
++            }, out bool modified);
++
++            return modified;
++        }
++
+         /// <summary>
+         /// Check and optionally consume the dirty flags for a given texture.
+         /// The state is shared between views of the same layers and levels.
+diff --git a/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs b/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
+index 667e66a..6ee88f1 100644
+--- a/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
++++ b/src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs
+@@ -73,10 +73,43 @@ namespace Ryujinx.Graphics.Gpu.Image
+         }
+ 
+         private readonly GpuChannel _channel;
+-        private readonly BitMap _invalidMap;
++        private BitMap _invalidMap;
++        private int _invalidMapSequence;
+         private readonly ConcurrentQueue<DereferenceRequest> _dereferenceQueue = new();
+         private TextureDescriptor _defaultDescriptor;
+ 
++        private const int ModifiedLogSize = 1024;
++
++        /// <summary>
++        /// Ring buffer with the latest modified ranges of texture IDs.
++        /// </summary>
++        private readonly (int Start, int Count)[] _modifiedLog = new (int, int)[ModifiedLogSize];
++
++        /// <summary>
++        /// Total number of modified ranges that were ever added to the log.
++        /// </summary>
++        public long ModifiedLogPosition { get; private set; }
++
++        /// <summary>
++        /// Checks if all modified ranges since a given log position are still available.
++        /// </summary>
++        /// <param name="position">Log position</param>
++        /// <returns>True if the ranges are available, false if some of them were already overwritten</returns>
++        public bool HasModifiedRangesSince(long position)
++        {
++            return ModifiedLogPosition - position <= ModifiedLogSize;
++        }
++
++        /// <summary>
++        /// Gets a modified range of texture IDs from the log.
++        /// </summary>
++        /// <param name="position">Log position</param>
++        /// <returns>First ID and number of IDs</returns>
++        public (int Start, int Count) GetModifiedRange(long position)
++        {
++            return _modifiedLog[position % ModifiedLogSize];
++        }
++
+         /// <summary>
+         /// List of textures that shares the same memory region, but have different formats.
+         /// </summary>
+@@ -189,17 +222,35 @@ namespace Ryujinx.Graphics.Gpu.Image
+                 // descriptor address before decoding format, dimensions, or layout fields.
+                 ulong address = descriptor.UnpackAddress();
+ 
+-                if (address == 0 || !_channel.MemoryManager.IsMapped(address))
++                if (address == 0)
+                 {
+                     _invalidMap.Set(id);
+                     return ref descriptor;
+                 }
+ 
++                // Memory might have been mapped since those textures were found to be invalid, so they need to be checked again.
++                int mapSequence = _channel.MemoryManager.MapSequence;
++
++                if (_invalidMapSequence != mapSequence)
++                {
++                    _invalidMapSequence = mapSequence;
++                    _invalidMap = new BitMap(Items.Length);
++                }
++
+                 if (_invalidMap.IsSet(id))
+                 {
+                     return ref descriptor;
+                 }
+ 
++                // Sparse textures can have their start unmapped, while other parts of it have data.
++                // Those are only accepted if the descriptor has a valid format, otherwise it is most likely garbage.
++                if (!_channel.MemoryManager.IsMapped(address) &&
++                    !FormatTable.TryGetTextureFormat(descriptor.UnpackFormat(), descriptor.UnpackSrgb(), out _))
++                {
++                    _invalidMap.Set(id);
++                    return ref descriptor;
++                }
++
+                 texture = PhysicalMemory.TextureCache.FindShortCache(descriptor);
+ 
+                 if (texture == null)
+@@ -505,6 +556,9 @@ namespace Ryujinx.Graphics.Gpu.Image
+ 
+             ulong endAddress = address + size;
+ 
++            _modifiedLog[ModifiedLogPosition % ModifiedLogSize] = ((int)((address - Address) / DescriptorSize), (int)((size + DescriptorSize - 1) / DescriptorSize));
++            ModifiedLogPosition++;
++
+             for (; address < endAddress; address += DescriptorSize)
+             {
+                 int id = (int)((address - Address) / DescriptorSize);
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+index 83869ed..77f5225 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+@@ -1,3 +1,4 @@
++using Ryujinx.Common;
+ using Ryujinx.Graphics.GAL;
+ using Ryujinx.Memory.Range;
+ using System;
+@@ -44,6 +45,13 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         private readonly Dictionary<ulong, BufferCacheEntry> _dirtyCache;
+         private readonly Dictionary<ulong, BufferCacheEntry> _modifiedCache;
+         private bool _pruneCaches;
++
++        private const int RecentBuffersCount = 1024;
++
++        /// <summary>
++        /// Recently used buffers, indexed by page. Only accessed from the GPU thread, cleared when the buffer list changes.
++        /// </summary>
++        private readonly Buffer[] _recentBuffers = new Buffer[RecentBuffersCount];
+         private int _virtualModifiedSequenceNumber;
+ 
+         public event Action NotifyBuffersModified;
+@@ -484,6 +492,11 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         /// <param name="stage">The type of usage that created the buffer</param>
+         private void CreateBufferAligned(ulong address, ulong size, BufferStage stage)
+         {
++            if (TryGetRecentBuffer(address, size, out _))
++            {
++                return;
++            }
++
+             ReadOnlySpan<Buffer> overlaps = _buffers.FindOverlapsAsSpan(address, size);
+ 
+             if (overlaps.Length != 0)
+@@ -534,6 +547,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+                     Buffer[] overlapsArray = overlaps.ToArray();
+                     
++                    Array.Clear(_recentBuffers);
+                     _buffers.RemoveRange(overlaps[0], overlaps[^1]);
+                     
+                     ulong newSize = endAddress - address;
+@@ -544,6 +558,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             else
+             {
+                 // No overlap, just create a new buffer.
++                Array.Clear(_recentBuffers);
+                 _buffers.Add(new(_context, _physicalMemory, address, size, stage, sparseCompatible: false, []));
+             }
+         }
+@@ -599,6 +614,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                     
+                     Buffer[] overlapsArray = overlaps.ToArray();
+                     
++                    Array.Clear(_recentBuffers);
+                     _buffers.RemoveRange(overlaps[0], overlaps[^1]);
+                     
+                     _buffers.Add(CreateBufferAligned(address, newSize, stage, sparseAligned, overlapsArray));
+@@ -607,6 +623,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             else
+             {
+                 // No overlap, just create a new buffer.
++                Array.Clear(_recentBuffers);
+                 _buffers.Add(new(_context, _physicalMemory, address, size, stage, sparseAligned, []));
+             } 
+         }
+@@ -772,6 +789,58 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             dstBuffer.CopyToDependantVirtualBuffers(dstAddress, size);
+         }
+ 
++        /// <summary>
++        /// Copies a region of a texture into a buffer, without flushing the texture.
++        /// </summary>
++        /// <param name="memoryManager">GPU memory manager where the buffer is mapped</param>
++        /// <param name="texture">Texture to copy from. The first layer and level are used</param>
++        /// <param name="region">Region of the texture to copy, in texels</param>
++        /// <param name="gpuVa">GPU virtual address where the data will be written</param>
++        /// <param name="stride">Stride of the written data in bytes</param>
++        /// <returns>True if the copy was done, false if the destination is not supported</returns>
++        public bool TryCopyTextureRegion(MemoryManager memoryManager, Image.Texture texture, Rectangle<int> region, ulong gpuVa, int stride)
++        {
++            int bytesPerPixel = texture.Info.FormatInfo.BytesPerPixel;
++            ulong rowSize = (ulong)(region.Width * bytesPerPixel);
++            ulong size = (ulong)((region.Height - 1) * stride) + rowSize;
++
++            MultiRange range = TranslateAndCreateMultiBuffersPhysicalOnly(memoryManager, gpuVa, size, BufferStage.Copy);
++
++            if (range.Count != 1)
++            {
++                return false;
++            }
++
++            ulong address = range.GetSubRange(0).Address;
++
++            if (address == MemoryManager.PteUnmapped || memoryManager.Physical.TextureCache.HasOverlap(address, size))
++            {
++                return false;
++            }
++
++            Buffer buffer = GetBuffer(address, size, BufferStage.Copy);
++
++            int offset = (int)(address - buffer.Address);
++
++            // The host requires the offset to be aligned.
++            if (offset % bytesPerPixel != 0 || (offset & 3) != 0)
++            {
++                return false;
++            }
++
++            texture.HostTexture.CopyTo(new BufferRange(buffer.Handle, offset, (int)size), 0, 0, region, stride);
++
++            // Do not signal the space between the rows, it was not written.
++            for (int y = 0; y < region.Height; y++)
++            {
++                buffer.SignalModified(address + (ulong)(y * stride), rowSize, BufferStage.Copy);
++            }
++
++            buffer.CopyToDependantVirtualBuffers(address, size);
++
++            return true;
++        }
++
+         /// <summary>
+         /// Clears a buffer at a given address with the specified value.
+         /// </summary>
+@@ -903,7 +972,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+             if (size != 0)
+             {
+-                buffer = _buffers.FindOverlap(address, size);
++                buffer = FindBuffer(address, size);
+ 
+                 buffer.CopyFromDependantVirtualBuffers();
+                 buffer.SynchronizeMemory(address, size);
+@@ -921,6 +990,40 @@ namespace Ryujinx.Graphics.Gpu.Memory
+             return buffer;
+         }
+ 
++        /// <summary>
++        /// Tries to get a recently used buffer that fully contains the specified range.
++        /// Buffers never overlap, so a buffer that contains the range is the only match.
++        /// </summary>
++        /// <param name="address">Start address of the memory range</param>
++        /// <param name="size">Size in bytes of the memory range</param>
++        /// <param name="buffer">The buffer, if found</param>
++        /// <returns>True if the buffer was found, false otherwise</returns>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private bool TryGetRecentBuffer(ulong address, ulong size, out Buffer buffer)
++        {
++            buffer = _recentBuffers[(int)(address >> 12) & (RecentBuffersCount - 1)];
++
++            return buffer != null && buffer.Address <= address && buffer.EndAddress >= address + size;
++        }
++
++        /// <summary>
++        /// Finds the buffer at the specified range, checking the recently used buffers first.
++        /// </summary>
++        /// <param name="address">Start address of the memory range</param>
++        /// <param name="size">Size in bytes of the memory range</param>
++        /// <returns>The first buffer overlapping the range</returns>
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private Buffer FindBuffer(ulong address, ulong size)
++        {
++            if (!TryGetRecentBuffer(address, size, out Buffer buffer))
++            {
++                buffer = _buffers.FindOverlap(address, size);
++                _recentBuffers[(int)(address >> 12) & (RecentBuffersCount - 1)] = buffer;
++            }
++
++            return buffer;
++        }
++
+         /// <summary>
+         /// Performs guest to host memory synchronization of a given memory range.
+         /// </summary>
+@@ -953,7 +1056,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         {
+             if (size != 0)
+             {
+-                Buffer buffer = _buffers.FindOverlap(address, size);
++                Buffer buffer = FindBuffer(address, size);
+ 
+                 if (copyBackVirtual)
+                 {
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/CounterCache.cs b/src/Ryujinx.Graphics.Gpu/Memory/CounterCache.cs
+index 33381dd..7b8f0ae 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/CounterCache.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/CounterCache.cs
+@@ -120,7 +120,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         public bool FindAndFlush(ulong gpuVa)
+         {
+             int index = BinarySearch(gpuVa);
+-            if (index > 0)
++            if (index >= 0)
+             {
+                 _items[index].Event?.Flush();
+ 
+@@ -140,7 +140,7 @@ namespace Ryujinx.Graphics.Gpu.Memory
+         public ICounterEvent FindEvent(ulong gpuVa)
+         {
+             int index = BinarySearch(gpuVa);
+-            if (index > 0)
++            if (index >= 0)
+             {
+                 return _items[index].Event;
+             }
+diff --git a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+index 9e1972f..40e91b2 100644
+--- a/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
++++ b/src/Ryujinx.Graphics.Gpu/Memory/MemoryManager.cs
+@@ -35,6 +35,11 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+         public event EventHandler<UnmapEventArgs> MemoryUnmapped;
+ 
++        /// <summary>
++        /// Number of times that memory was mapped. It can be used to find out if an address that was unmapped before is worth checking again.
++        /// </summary>
++        public int MapSequence { get; private set; }
++
+         /// <summary>
+         /// Physical memory where the virtual memory is mapped into.
+         /// </summary>
+@@ -377,6 +382,8 @@ namespace Ryujinx.Graphics.Gpu.Memory
+                     SetPte(va + offset, PackPte(pa + offset, kind));
+                 }
+ 
++                MapSequence++;
++
+                 RunRemapActions(e);
+             }
+         }
+@@ -603,8 +610,15 @@ namespace Ryujinx.Graphics.Gpu.Memory
+ 
+             ulong pte = GetPte(va);
+ 
+-            for (; va < endVa && pte == PteUnmapped; va += PageSize - (va & PageMask))
++            while (pte == PteUnmapped)
+             {
++                va += PageSize - (va & PageMask);
++
++                if (va >= endVa || !ValidateAddress(va))
++                {
++                    break;
++                }
++
+                 pte = GetPte(va);
+             }
+ 
+diff --git a/src/Ryujinx.Graphics.Gpu/Shader/DiskCache/DiskCacheHostStorage.cs b/src/Ryujinx.Graphics.Gpu/Shader/DiskCache/DiskCacheHostStorage.cs
+index 7b58e18..a93c078 100644
+--- a/src/Ryujinx.Graphics.Gpu/Shader/DiskCache/DiskCacheHostStorage.cs
++++ b/src/Ryujinx.Graphics.Gpu/Shader/DiskCache/DiskCacheHostStorage.cs
+@@ -17,12 +17,13 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+         private const uint TochMagic = (byte)'T' | ((byte)'O' << 8) | ((byte)'C' << 16) | ((byte)'H' << 24);
+         private const uint ShdiMagic = (byte)'S' | ((byte)'H' << 8) | ((byte)'D' << 16) | ((byte)'I' << 24);
+         private const uint BufdMagic = (byte)'B' | ((byte)'U' << 8) | ((byte)'F' << 16) | ((byte)'D' << 24);
++        private const uint PtrsMagic = (byte)'P' | ((byte)'T' << 8) | ((byte)'R' << 16) | ((byte)'S' << 24);
+         private const uint TexdMagic = (byte)'T' | ((byte)'E' << 8) | ((byte)'X' << 16) | ((byte)'D' << 24);
+ 
+         private const ushort FileFormatVersionMajor = 1;
+         private const ushort FileFormatVersionMinor = 2;
+         private const uint FileFormatVersionPacked = ((uint)FileFormatVersionMajor << 16) | FileFormatVersionMinor;
+-        private const uint CodeGenVersion = 7354;
++        private const uint CodeGenVersion = 7355;
+ 
+         private const string SharedTocFileName = "shared.toc";
+         private const string SharedDataFileName = "shared.data";
+@@ -184,6 +185,11 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+             /// Indicates if the vertex shader accesses draw parameters.
+             /// </summary>
+             public bool UsesDrawParameters;
++
++            /// <summary>
++            /// Total constants that the vertex shader writes on addresses read from memory.
++            /// </summary>
++            public ushort PointerStoresCount;
+         }
+ 
+         private readonly DiskCacheGuestStorage _guestStorage;
+@@ -772,6 +778,7 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+             BufferDescriptor[] sBuffers = new BufferDescriptor[dataInfo.SBuffersCount];
+             TextureDescriptor[] textures = new TextureDescriptor[dataInfo.TexturesCount];
+             TextureDescriptor[] images = new TextureDescriptor[dataInfo.ImagesCount];
++            PointerStoreDescriptor[] pointerStores = new PointerStoreDescriptor[dataInfo.PointerStoresCount];
+ 
+             for (int index = 0; index < dataInfo.CBuffersCount; index++)
+             {
+@@ -793,11 +800,17 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+                 dataReader.ReadWithMagicAndSize(ref images[index], TexdMagic);
+             }
+ 
++            for (int index = 0; index < dataInfo.PointerStoresCount; index++)
++            {
++                dataReader.ReadWithMagicAndSize(ref pointerStores[index], PtrsMagic);
++            }
++
+             return new ShaderProgramInfo(
+                 cBuffers,
+                 sBuffers,
+                 textures,
+                 images,
++                pointerStores,
+                 dataInfo.Stage,
+                 dataInfo.GeometryVerticesPerPrimitive,
+                 dataInfo.GeometryMaxOutputVertices,
+@@ -838,6 +851,7 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+                 UsesRtLayer = info.UsesRtLayer,
+                 ClipDistancesWritten = info.ClipDistancesWritten,
+                 FragmentOutputMap = info.FragmentOutputMap,
++                PointerStoresCount = (ushort)info.PointerStores.Count,
+             };
+ 
+             dataWriter.WriteWithMagicAndSize(ref dataInfo, ShdiMagic);
+@@ -865,6 +879,12 @@ namespace Ryujinx.Graphics.Gpu.Shader.DiskCache
+                 TextureDescriptor entry = info.Images[index];
+                 dataWriter.WriteWithMagicAndSize(ref entry, TexdMagic);
+             }
++
++            for (int index = 0; index < info.PointerStores.Count; index++)
++            {
++                PointerStoreDescriptor entry = info.PointerStores[index];
++                dataWriter.WriteWithMagicAndSize(ref entry, PtrsMagic);
++            }
+         }
+     }
+ }
+diff --git a/src/Ryujinx.Graphics.Nvdec/Types/Vp9/PictureInfo.cs b/src/Ryujinx.Graphics.Nvdec/Types/Vp9/PictureInfo.cs
+index a6fb368..ab7bca8 100644
+--- a/src/Ryujinx.Graphics.Nvdec/Types/Vp9/PictureInfo.cs
++++ b/src/Ryujinx.Graphics.Nvdec/Types/Vp9/PictureInfo.cs
+@@ -22,9 +22,9 @@ namespace Ryujinx.Graphics.Nvdec.Types.Vp9
+         public byte FirstLevel;
+         public byte SharpnessLevel;
+         public byte BaseQIndex;
+-        public byte YDcDeltaQ;
+-        public byte UvAcDeltaQ;
+-        public byte UvDcDeltaQ;
++        public sbyte YDcDeltaQ;
++        public sbyte UvAcDeltaQ;
++        public sbyte UvDcDeltaQ;
+         public byte Lossless;
+         public byte TxMode;
+         public byte AllowHighPrecisionMv;
+diff --git a/src/Ryujinx.Graphics.OpenGL/Image/TextureBuffer.cs b/src/Ryujinx.Graphics.OpenGL/Image/TextureBuffer.cs
+index 9ad4eb8..167d0b9 100644
+--- a/src/Ryujinx.Graphics.OpenGL/Image/TextureBuffer.cs
++++ b/src/Ryujinx.Graphics.OpenGL/Image/TextureBuffer.cs
+@@ -54,6 +54,11 @@ namespace Ryujinx.Graphics.OpenGL.Image
+             throw new NotImplementedException();
+         }
+ 
++        public void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            throw new NotImplementedException();
++        }
++
+         /// <inheritdoc/>
+         public void SetData(MemoryOwner<byte> data)
+         {
+diff --git a/src/Ryujinx.Graphics.OpenGL/Image/TextureView.cs b/src/Ryujinx.Graphics.OpenGL/Image/TextureView.cs
+index 9b1df80..1f81854 100644
+--- a/src/Ryujinx.Graphics.OpenGL/Image/TextureView.cs
++++ b/src/Ryujinx.Graphics.OpenGL/Image/TextureView.cs
+@@ -313,6 +313,35 @@ namespace Ryujinx.Graphics.OpenGL.Image
+             return new PinnedSpan<byte>((byte*)target.ToPointer() + offset, size);
+         }
+ 
++        public void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            FormatInfo format = FormatTable.GetFormatInfo(Info.Format);
++
++            int size = (region.Height - 1) * stride + region.Width * Info.BytesPerPixel;
++
++            GL.BindBuffer(BufferTarget.PixelPackBuffer, range.Handle);
++            GL.PixelStore(PixelStoreParameter.PackRowLength, stride / Info.BytesPerPixel);
++            GL.PixelStore(PixelStoreParameter.PackAlignment, 1);
++
++            GL.GetTextureSubImage(
++                Handle,
++                level,
++                region.X,
++                region.Y,
++                layer,
++                region.Width,
++                region.Height,
++                1,
++                format.PixelFormat,
++                format.PixelType,
++                size,
++                (nint)range.Offset);
++
++            GL.PixelStore(PixelStoreParameter.PackAlignment, 4);
++            GL.PixelStore(PixelStoreParameter.PackRowLength, 0);
++            GL.BindBuffer(BufferTarget.PixelPackBuffer, 0);
++        }
++
+         public void CopyTo(BufferRange range, int layer, int level, int stride)
+         {
+             if (stride != 0 && stride != BitUtils.AlignUp(Info.Width * Info.BytesPerPixel, 4))
+diff --git a/src/Ryujinx.Graphics.OpenGL/OpenGLRenderer.cs b/src/Ryujinx.Graphics.OpenGL/OpenGLRenderer.cs
+index f2dea83..287ec7e 100644
+--- a/src/Ryujinx.Graphics.OpenGL/OpenGLRenderer.cs
++++ b/src/Ryujinx.Graphics.OpenGL/OpenGLRenderer.cs
+@@ -192,6 +192,7 @@ namespace Ryujinx.Graphics.OpenGL
+                 supportsViewportMask: HwCapabilities.SupportsViewportArray2,
+                 supportsViewportSwizzle: HwCapabilities.SupportsViewportSwizzle,
+                 supportsIndirectParameters: HwCapabilities.SupportsIndirectParameters,
++                supportsCounterConditionalRendering: false,
+                 supportsDepthClipControl: true,
+                 uniformBufferSetIndex: 0,
+                 storageBufferSetIndex: 1,
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/IoMap.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/IoMap.cs
+index 8c45c0b..59dcc5f 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/IoMap.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Glsl/Instructions/IoMap.cs
+@@ -41,6 +41,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions
+                 IoVariable.PointSize => ("gl_PointSize", AggregateType.FP32),
+                 IoVariable.Position => ("gl_Position", AggregateType.Vector4 | AggregateType.FP32),
+                 IoVariable.PrimitiveId => GetPrimitiveIdVariableName(definitions.Stage, isOutput),
++                IoVariable.SampleIndex => ("gl_SampleID", AggregateType.S32),
+                 IoVariable.SubgroupEqMask => GetSubgroupMaskVariableName(hostCapabilities.SupportsShaderBallot, "Eq"),
+                 IoVariable.SubgroupGeMask => GetSubgroupMaskVariableName(hostCapabilities.SupportsShaderBallot, "Ge"),
+                 IoVariable.SubgroupGtMask => GetSubgroupMaskVariableName(hostCapabilities.SupportsShaderBallot, "Gt"),
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
+index e1571fc..c6dbb02 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Declarations.cs
+@@ -627,6 +627,12 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+ 
+             if (!isOutput)
+             {
++                if (ioVariable == IoVariable.SampleIndex)
++                {
++                    // Integer fragment inputs can't be interpolated.
++                    context.Decorate(spvVar, Decoration.Flat);
++                }
++
+                 switch (iq)
+                 {
+                     case PixelImap.Constant:
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/IoMap.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/IoMap.cs
+index 1fd8a73..4436c44 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/IoMap.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/IoMap.cs
+@@ -32,6 +32,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                 IoVariable.PointSize => (BuiltIn.PointSize, AggregateType.FP32),
+                 IoVariable.Position => (BuiltIn.Position, AggregateType.Vector4 | AggregateType.FP32),
+                 IoVariable.PrimitiveId => (BuiltIn.PrimitiveId, AggregateType.S32),
++                IoVariable.SampleIndex => (BuiltIn.SampleId, AggregateType.S32),
+                 IoVariable.SubgroupEqMask => (BuiltIn.SubgroupEqMask, AggregateType.Vector4 | AggregateType.U32),
+                 IoVariable.SubgroupGeMask => (BuiltIn.SubgroupGeMask, AggregateType.Vector4 | AggregateType.U32),
+                 IoVariable.SubgroupGtMask => (BuiltIn.SubgroupGtMask, AggregateType.Vector4 | AggregateType.U32),
+diff --git a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+index e156144..24d3078 100644
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/SpirvGenerator.cs
+@@ -73,6 +73,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
+                     context.AddCapability(Capability.Geometry);
+                 }
+ 
++                if (context.Info.IoDefinitions.Contains(new IoDefinition(StorageKind.Input, IoVariable.SampleIndex)))
++                {
++                    context.AddCapability(Capability.SampleRateShading);
++                }
++
+                 if (context.HostCapabilities.SupportsFragmentShaderInterlock)
+                 {
+                     context.AddCapability(Capability.FragmentShaderPixelInterlockEXT);
+diff --git a/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs b/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
+index d77621d..46851cc 100644
+--- a/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
++++ b/src/Ryujinx.Graphics.Shader/Instructions/InstEmit.cs
+@@ -1,6 +1,9 @@
+ using Ryujinx.Graphics.Shader.Decoders;
++using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+ using Ryujinx.Graphics.Shader.Translation;
+ 
++using static Ryujinx.Graphics.Shader.Instructions.InstEmitHelper;
++
+ namespace Ryujinx.Graphics.Shader.Instructions
+ {
+     static partial class InstEmit
+@@ -196,9 +199,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+         public static void Pixld(EmitterContext context)
+         {
+-            context.GetOp<InstPixld>();
++            InstPixld op = context.GetOp<InstPixld>();
++
++            if (op.PixMode == PixMode.MyIndex && context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
++            {
++                context.Copy(GetDest(op.Dest), context.Load(StorageKind.Input, IoVariable.SampleIndex));
++
++                return;
++            }
+ 
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
++            context.TranslatorContext.GpuAccessor.Log($"Shader instruction Pixld mode {op.PixMode} is not implemented.");
+         }
+ 
+         public static void Plongjmp(EmitterContext context)
+diff --git a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/IoVariable.cs b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/IoVariable.cs
+index 21e2086..c4c7c25 100644
+--- a/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/IoVariable.cs
++++ b/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/IoVariable.cs
+@@ -28,6 +28,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+         PointSize,
+         Position,
+         PrimitiveId,
++        SampleIndex,
+         SubgroupEqMask,
+         SubgroupGeMask,
+         SubgroupGtMask,
+diff --git a/src/Ryujinx.Graphics.Shader/PointerStoreDescriptor.cs b/src/Ryujinx.Graphics.Shader/PointerStoreDescriptor.cs
+new file mode 100644
+index 0000000..017bd74
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Shader/PointerStoreDescriptor.cs
+@@ -0,0 +1,28 @@
++namespace Ryujinx.Graphics.Shader
++{
++    /// <summary>
++    /// Describes a constant written by a vertex shader to an address that is read from a list of pointers.
++    /// The list is stored on a storage buffer, and is indexed by the vertex ID.
++    /// </summary>
++    public readonly struct PointerStoreDescriptor
++    {
++        // New fields should be added to the end of the struct to keep disk shader cache compatibility.
++
++        public readonly int SbCbSlot;
++        public readonly int SbCbOffset;
++        public readonly int Stride;
++        public readonly int ListOffset;
++        public readonly int StoreOffset;
++        public readonly uint Value;
++
++        public PointerStoreDescriptor(int sbCbSlot, int sbCbOffset, int stride, int listOffset, int storeOffset, uint value)
++        {
++            SbCbSlot = sbCbSlot;
++            SbCbOffset = sbCbOffset;
++            Stride = stride;
++            ListOffset = listOffset;
++            StoreOffset = storeOffset;
++            Value = value;
++        }
++    }
++}
+diff --git a/src/Ryujinx.Graphics.Shader/ShaderProgramInfo.cs b/src/Ryujinx.Graphics.Shader/ShaderProgramInfo.cs
+index 22823ac..c72360d 100644
+--- a/src/Ryujinx.Graphics.Shader/ShaderProgramInfo.cs
++++ b/src/Ryujinx.Graphics.Shader/ShaderProgramInfo.cs
+@@ -9,6 +9,7 @@ namespace Ryujinx.Graphics.Shader
+         public ReadOnlyCollection<BufferDescriptor> SBuffers { get; }
+         public ReadOnlyCollection<TextureDescriptor> Textures { get; }
+         public ReadOnlyCollection<TextureDescriptor> Images { get; }
++        public ReadOnlyCollection<PointerStoreDescriptor> PointerStores { get; }
+ 
+         public ShaderStage Stage { get; }
+         public int GeometryVerticesPerPrimitive { get; }
+@@ -26,6 +27,7 @@ namespace Ryujinx.Graphics.Shader
+             BufferDescriptor[] sBuffers,
+             TextureDescriptor[] textures,
+             TextureDescriptor[] images,
++            PointerStoreDescriptor[] pointerStores,
+             ShaderStage stage,
+             int geometryVerticesPerPrimitive,
+             int geometryMaxOutputVertices,
+@@ -41,6 +43,7 @@ namespace Ryujinx.Graphics.Shader
+             SBuffers = Array.AsReadOnly(sBuffers);
+             Textures = Array.AsReadOnly(textures);
+             Images = Array.AsReadOnly(images);
++            PointerStores = Array.AsReadOnly(pointerStores);
+ 
+             Stage = stage;
+             GeometryVerticesPerPrimitive = geometryVerticesPerPrimitive;
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+index 55628c8..3c594da 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/GlobalToStorage.cs
+@@ -73,10 +73,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             private readonly List<Entry> _entries;
+             private readonly Dictionary<LsKey, Dictionary<uint, SearchResult>> _sharedEntries;
++            private readonly Dictionary<Operand, SearchResult> _loads;
+             private readonly HelperFunctionManager _hfm;
+ 
+-            public GtsContext(HelperFunctionManager hfm)
++            public ShaderStage Stage { get; }
++
++            public GtsContext(HelperFunctionManager hfm, ShaderStage stage)
+             {
++                Stage = stage;
++                _loads = [];
+                 _entries = [];
+                 _sharedEntries = new Dictionary<LsKey, Dictionary<uint, SearchResult>>();
+                 _hfm = hfm;
+@@ -125,6 +130,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 return false;
+             }
+ 
++            public void AddLoad(Operand dest, SearchResult result)
++            {
++                _loads[dest] = result;
++            }
++
++            public bool TryGetLoad(Operand dest, out SearchResult result)
++            {
++                return _loads.TryGetValue(dest, out result);
++            }
++
+             public void AddMemoryTargetCb(LsMemoryType type, Operand baseOffset, int constOffset, uint targetCb, SearchResult result)
+             {
+                 LsKey key = new(baseOffset, constOffset, type);
+@@ -211,9 +226,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             BasicBlock[] blocks,
+             ResourceManager resourceManager,
+             IGpuAccessor gpuAccessor,
+-            TargetLanguage targetLanguage)
++            TargetLanguage targetLanguage,
++            ShaderStage stage)
+         {
+-            GtsContext gtsContext = new(hfm);
++            GtsContext gtsContext = new(hfm, stage);
+ 
+             foreach (BasicBlock block in blocks)
+             {
+@@ -317,6 +333,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+                 Operand offset = result.Offset;
+ 
++                if (operation.Inst == Instruction.Load && operation.StorageKind == StorageKind.GlobalMemory)
++                {
++                    gtsContext.AddLoad(operation.Dest, result);
++                }
++
+                 bool storageUnaligned = gpuAccessor.QueryHasUnalignedStorageBuffer();
+ 
+                 if (storageUnaligned)
+@@ -653,9 +674,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             targetCbs.Sort();
+ 
+-            if (targetCbs.Count == 0)
++            if (targetCbs.Count == 0 && !TryAddPointerStore(gtsContext, resourceManager, block, operation))
+             {
+-                gpuAccessor.Log($"Failed to find storage buffer for global memory operation \"{operation.Inst}\".");
++                gpuAccessor.Log($"Failed to find storage buffer for global memory operation \"{operation.Inst}\" ({operation.StorageKind}, address from {globalAddress.Type} {(globalAddress.AsgOp as Operation)?.Inst}).");
+             }
+ 
+             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
+@@ -774,6 +795,94 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             return true;
+         }
+ 
++        private static bool TryAddPointerStore(GtsContext gtsContext, ResourceManager resourceManager, BasicBlock block, Operation operation)
++        {
++            // Some games use a vertex shader without outputs to write constants on a list of addresses, for example
++            // to reset the arguments of indirect draws. Since the address comes from memory, we can't know which
++            // storage buffer it is. If all the information needed is known here, we let the GPU emulator do the write.
++            // The store must be unconditional.
++
++            if (gtsContext.Stage != ShaderStage.Vertex ||
++                !IsAlwaysExecuted(block) ||
++                operation.Inst != Instruction.Store ||
++                operation.StorageKind != StorageKind.GlobalMemory)
++            {
++                return false;
++            }
++
++            Operand value = operation.GetSource(operation.SourcesCount - 1);
++
++            if (value.Type != OperandType.Constant)
++            {
++                return false;
++            }
++
++            (Operand pointer, int storeOffset) = SplitConstantOffset(operation.GetSource(0));
++
++            if (!gtsContext.TryGetLoad(pointer, out SearchResult result) || result.Offset == null)
++            {
++                return false;
++            }
++
++            (Operand index, int listOffset) = SplitConstantOffset(result.Offset);
++
++            if (index.AsgOp is not Operation shiftOp ||
++                shiftOp.Inst != Instruction.ShiftLeft ||
++                shiftOp.GetSource(1).Type != OperandType.Constant ||
++                shiftOp.GetSource(0).AsgOp is not Operation { Inst: Instruction.Load, StorageKind: StorageKind.Input } loadOp ||
++                (IoVariable)loadOp.GetSource(0).Value is not (IoVariable.VertexId or IoVariable.VertexIndex))
++            {
++                return false;
++            }
++
++            resourceManager.AddPointerStore(new PointerStoreDescriptor(
++                result.SbCbSlot,
++                result.SbCbOffset,
++                1 << shiftOp.GetSource(1).Value,
++                listOffset + result.ConstOffset,
++                storeOffset,
++                (uint)value.Value));
++
++            return true;
++        }
++
++        private static bool IsAlwaysExecuted(BasicBlock block)
++        {
++            // Walk back to the entry block, and make sure that there are no branches on the way.
++
++            while (block.Predecessors.Count == 1)
++            {
++                block = block.Predecessors[0];
++
++                if (block.HasBranch)
++                {
++                    return false;
++                }
++            }
++
++            return block.Predecessors.Count == 0;
++        }
++
++        private static (Operand, int) SplitConstantOffset(Operand value)
++        {
++            if (value.AsgOp is Operation addOp && addOp.Inst == Instruction.Add)
++            {
++                Operand src1 = addOp.GetSource(0);
++                Operand src2 = addOp.GetSource(1);
++
++                if (src1.Type == OperandType.Constant)
++                {
++                    return (src2, src1.Value);
++                }
++                else if (src2.Type == OperandType.Constant)
++                {
++                    return (src1, src2.Value);
++                }
++            }
++
++            return (value, 0);
++        }
++
+         private static uint PackCbSlotAndOffset(int cbSlot, int cbOffset)
+         {
+             return (uint)((ushort)cbSlot | ((ushort)cbOffset << 16));
+@@ -913,10 +1022,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 {
+                     Operand bitOffset = HelperFunctionManager.GetBitOffset(context, offset);
+ 
+-                    GenerateAtomicCasLoop(context, wordOffset, binding, (memValue) =>
+-                    {
+-                        return context.BitfieldInsert(memValue, value, bitOffset, Const(bitSize));
+-                    });
++                    // Clear the old value and then insert the new one. This does not need a loop, which might never finish
++                    // if the host compiler moves the (non-volatile) load out of it, or if the access is out of bounds.
++                    // Writes to other parts of the same word from other invocations are preserved.
++
++                    Operand mask = context.ShiftLeft(Const((int)(uint.MaxValue >> (32 - bitSize))), bitOffset);
++                    Operand maskedValue = context.BitwiseAnd(context.ShiftLeft(value, bitOffset), mask);
++
++                    context.AtomicAnd(StorageKind.StorageBuffer, binding, Const(0), wordOffset, context.BitwiseNot(mask));
++                    context.AtomicOr(StorageKind.StorageBuffer, binding, Const(0), wordOffset, maskedValue);
+                 }
+                 else
+                 {
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+index 022532a..aee82da 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+@@ -18,7 +18,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+             // TODO: Some of those are not optimizations and shouldn't be here.
+ 
+-            GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage);
++            GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage, context.Stage);
+ 
+             bool hostSupportsShaderFloat64 = context.GpuAccessor.QueryHostSupportsShaderFloat64();
+ 
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+index 2fc1534..af70dd0 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -48,6 +48,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+ 
+         public int LocalVertexDataMemoryId { get; private set; }
+         public int LocalTopologyRemapMemoryId { get; private set; }
++        private readonly List<PointerStoreDescriptor> _pointerStores = [];
++
+         public int LocalVertexIndexVertexRateMemoryId { get; private set; }
+         public int LocalVertexIndexInstanceRateMemoryId { get; private set; }
+         public int LocalGeometryOutputVertexCountMemoryId { get; private set; }
+@@ -159,6 +161,16 @@ namespace Ryujinx.Graphics.Shader.Translation
+             return setAndBinding.Binding;
+         }
+ 
++        public void AddPointerStore(PointerStoreDescriptor descriptor)
++        {
++            _pointerStores.Add(descriptor);
++        }
++
++        public PointerStoreDescriptor[] GetPointerStoreDescriptors()
++        {
++            return _pointerStores.ToArray();
++        }
++
+         public bool TryGetStorageBufferBinding(int sbCbSlot, int sbCbOffset, bool write, out int binding)
+         {
+             if (!TryGetSbSlot((byte)sbCbSlot, (ushort)sbCbOffset, out int slot))
+diff --git a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+index c7c5629..cedf9e8 100644
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -345,6 +345,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+                 resourceManager.GetStorageBufferDescriptors(),
+                 resourceManager.GetTextureDescriptors(),
+                 resourceManager.GetImageDescriptors(),
++                resourceManager.GetPointerStoreDescriptors(),
+                 originalDefinitions.Stage,
+                 geometryVerticesPerPrimitive,
+                 originalDefinitions.MaxOutputVertices,
+diff --git a/src/Ryujinx.Graphics.Vulkan/CommandBufferPool.cs b/src/Ryujinx.Graphics.Vulkan/CommandBufferPool.cs
+index 311cc23..d40ed13 100644
+--- a/src/Ryujinx.Graphics.Vulkan/CommandBufferPool.cs
++++ b/src/Ryujinx.Graphics.Vulkan/CommandBufferPool.cs
+@@ -1,5 +1,6 @@
+ using Silk.NET.Vulkan;
+ using System;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Threading;
+@@ -18,6 +19,7 @@ namespace Ryujinx.Graphics.Vulkan
+         private readonly Device _device;
+         private readonly Queue _queue;
+         private readonly Lock _queueLock;
++        private readonly ConcurrentQueue<Fence> _fencePool = new();
+         private readonly bool _concurrentFenceWaitUnsupported;
+         private readonly CommandPool _pool;
+         private readonly Thread _owner;
+@@ -349,7 +351,7 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+             if (refreshFence)
+             {
+-                entry.Fence = new FenceHolder(_api, _device, _concurrentFenceWaitUnsupported);
++                entry.Fence = new FenceHolder(_api, _device, _concurrentFenceWaitUnsupported, _fencePool);
+             }
+             else
+             {
+@@ -364,6 +366,11 @@ namespace Ryujinx.Graphics.Vulkan
+                 WaitAndDecrementRef(i, refreshFence: false);
+             }
+ 
++            while (_fencePool.TryDequeue(out Fence fence))
++            {
++                _api.DestroyFence(_device, fence, null);
++            }
++
+             _api.DestroyCommandPool(_device, _pool, null);
+         }
+     }
+diff --git a/src/Ryujinx.Graphics.Vulkan/Effects/FsrScalingFilter.cs b/src/Ryujinx.Graphics.Vulkan/Effects/FsrScalingFilter.cs
+index 64b6c3b..be13a76 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Effects/FsrScalingFilter.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Effects/FsrScalingFilter.cs
+@@ -89,29 +89,28 @@ namespace Ryujinx.Graphics.Vulkan.Effects
+             Extent2D source,
+             Extent2D destination)
+         {
+-            if (_intermediaryTexture == null
+-                || _intermediaryTexture.Info.Width != width
+-                || _intermediaryTexture.Info.Height != height
+-                || !_intermediaryTexture.Info.Equals(view.Info))
++            TextureCreateInfo originalInfo = view.Info;
++
++            TextureCreateInfo info = new(
++                width,
++                height,
++                originalInfo.Depth,
++                originalInfo.Levels,
++                originalInfo.Samples,
++                originalInfo.BlockWidth,
++                originalInfo.BlockHeight,
++                originalInfo.BytesPerPixel,
++                originalInfo.Format,
++                originalInfo.DepthStencilMode,
++                originalInfo.Target,
++                originalInfo.SwizzleR,
++                originalInfo.SwizzleG,
++                originalInfo.SwizzleB,
++                originalInfo.SwizzleA);
++
++            // Compare with the output sized info, since the size of the input view is usually different.
++            if (_intermediaryTexture == null || !_intermediaryTexture.Info.Equals(info))
+             {
+-                TextureCreateInfo originalInfo = view.Info;
+-
+-                TextureCreateInfo info = new(
+-                    width,
+-                    height,
+-                    originalInfo.Depth,
+-                    originalInfo.Levels,
+-                    originalInfo.Samples,
+-                    originalInfo.BlockWidth,
+-                    originalInfo.BlockHeight,
+-                    originalInfo.BytesPerPixel,
+-                    originalInfo.Format,
+-                    originalInfo.DepthStencilMode,
+-                    originalInfo.Target,
+-                    originalInfo.SwizzleR,
+-                    originalInfo.SwizzleG,
+-                    originalInfo.SwizzleB,
+-                    originalInfo.SwizzleA);
+                 _intermediaryTexture?.Dispose();
+                 _intermediaryTexture = _renderer.CreateTexture(info) as TextureView;
+             }
+diff --git a/src/Ryujinx.Graphics.Vulkan/FenceHolder.cs b/src/Ryujinx.Graphics.Vulkan/FenceHolder.cs
+index 63737f3..eeb0491 100644
+--- a/src/Ryujinx.Graphics.Vulkan/FenceHolder.cs
++++ b/src/Ryujinx.Graphics.Vulkan/FenceHolder.cs
+@@ -1,5 +1,6 @@
+ using Silk.NET.Vulkan;
+ using System;
++using System.Collections.Concurrent;
+ using System.Threading;
+ 
+ namespace Ryujinx.Graphics.Vulkan
+@@ -13,19 +14,30 @@ namespace Ryujinx.Graphics.Vulkan
+         private int _lock;
+         private readonly bool _concurrentWaitUnsupported;
+         private bool _disposed;
++        private readonly ConcurrentQueue<Fence> _pool;
+ 
+-        public unsafe FenceHolder(Vk api, Device device, bool concurrentWaitUnsupported)
++        public unsafe FenceHolder(Vk api, Device device, bool concurrentWaitUnsupported, ConcurrentQueue<Fence> pool)
+         {
++            _pool = pool;
+             _api = api;
+             _device = device;
+             _concurrentWaitUnsupported = concurrentWaitUnsupported;
+ 
+-            FenceCreateInfo fenceCreateInfo = new()
++            if (pool.TryDequeue(out _fence))
+             {
+-                SType = StructureType.FenceCreateInfo,
+-            };
++                // Pooled fences have no users left, and were either signaled or never submitted.
++                Fence fence = _fence;
++                api.ResetFences(device, 1, in fence).ThrowOnError();
++            }
++            else
++            {
++                FenceCreateInfo fenceCreateInfo = new()
++                {
++                    SType = StructureType.FenceCreateInfo,
++                };
+ 
+-            api.CreateFence(device, in fenceCreateInfo, null, out _fence).ThrowOnError();
++                api.CreateFence(device, in fenceCreateInfo, null, out _fence).ThrowOnError();
++            }
+ 
+             _referenceCount = 1;
+         }
+@@ -79,7 +91,7 @@ namespace Ryujinx.Graphics.Vulkan
+         {
+             if (Interlocked.Decrement(ref _referenceCount) == 0)
+             {
+-                _api.DestroyFence(_device, _fence, Span<AllocationCallbacks>.Empty);
++                _pool.Enqueue(_fence);
+                 _fence = default;
+             }
+         }
+diff --git a/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs b/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
+index 0172b5b..2789b8b 100644
+--- a/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
++++ b/src/Ryujinx.Graphics.Vulkan/PipelineBase.cs
+@@ -44,6 +44,9 @@ namespace Ryujinx.Graphics.Vulkan
+         private PrimitiveTopology _topology;
+ 
+         private ulong _currentPipelineHandle;
++        private Auto<DisposablePipeline> _lastGraphicsPipeline;
++        private ShaderCollection _lastGraphicsProgram;
++        private PipelineUid _lastGraphicsState;
+ 
+         protected Auto<DisposablePipeline> Pipeline;
+ 
+@@ -223,7 +226,9 @@ namespace Ryujinx.Graphics.Vulkan
+             ClearAttachment attachment = new(ImageAspectFlags.ColorBit, (uint)index, clearValue);
+             ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+ 
++            BeginConditionalDraw();
+             Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
++            EndConditionalDraw();
+         }
+ 
+         public unsafe void ClearRenderTargetDepthStencil(int layer, int layerCount, float depthValue, bool depthMask, int stencilValue, bool stencilMask)
+@@ -260,7 +265,9 @@ namespace Ryujinx.Graphics.Vulkan
+             ClearAttachment attachment = new(flags, 0, clearValue);
+             ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+ 
++            BeginConditionalDraw();
+             Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
++            EndConditionalDraw();
+         }
+ 
+         public unsafe void CommandBufferBarrier()
+@@ -359,13 +366,17 @@ namespace Ryujinx.Graphics.Vulkan
+                 BeginRenderPass(); // May have been interrupted to set buffer data.
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDrawIndexed(CommandBuffer, (uint)indexCount, (uint)instanceCount, 0, firstVertex, (uint)firstInstance);
++                EndConditionalDraw();
+             }
+             else
+             {
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDraw(CommandBuffer, (uint)vertexCount, (uint)instanceCount, (uint)firstVertex, (uint)firstInstance);
++                EndConditionalDraw();
+             }
+         }
+ 
+@@ -425,13 +436,17 @@ namespace Ryujinx.Graphics.Vulkan
+                 BeginRenderPass(); // May have been interrupted to set buffer data.
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDrawIndexed(CommandBuffer, (uint)convertedCount, (uint)instanceCount, 0, firstVertex, (uint)firstInstance);
++                EndConditionalDraw();
+             }
+             else
+             {
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDrawIndexed(CommandBuffer, (uint)indexCount, (uint)instanceCount, (uint)firstIndex, firstVertex, (uint)firstInstance);
++                EndConditionalDraw();
+             }
+         }
+ 
+@@ -471,13 +486,17 @@ namespace Ryujinx.Graphics.Vulkan
+                 BeginRenderPass(); // May have been interrupted to set buffer data.
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDrawIndexedIndirect(CommandBuffer, indirectBufferAuto.Get(Cbs, 0, indirectBuffer.Size).Value, 0, 1, (uint)indirectBuffer.Size);
++                EndConditionalDraw();
+             }
+             else
+             {
+                 ResumeTransformFeedbackInternal();
+ 
++                BeginConditionalDraw();
+                 Gd.Api.CmdDrawIndexedIndirect(CommandBuffer, buffer, (ulong)indirectBuffer.Offset, 1, (uint)indirectBuffer.Size);
++                EndConditionalDraw();
+             }
+         }
+ 
+@@ -523,6 +542,7 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+                 if (Gd.Capabilities.SupportsIndirectParameters)
+                 {
++                    BeginConditionalDraw();
+                     Gd.DrawIndirectCountApi.CmdDrawIndexedIndirectCount(
+                         CommandBuffer,
+                         indirectBufferAuto.Get(Cbs, 0, indirectBuffer.Size).Value,
+@@ -531,18 +551,21 @@ namespace Ryujinx.Graphics.Vulkan
+                         (ulong)parameterBuffer.Offset,
+                         (uint)maxDrawCount,
+                         (uint)stride);
++                    EndConditionalDraw();
+                 }
+                 else
+                 {
+                     // This is also fine because the indirect data conversion always zeros
+                     // the entries that are past the current draw count.
+ 
++                    BeginConditionalDraw();
+                     Gd.Api.CmdDrawIndexedIndirect(
+                         CommandBuffer,
+                         indirectBufferAuto.Get(Cbs, 0, indirectBuffer.Size).Value,
+                         0,
+                         (uint)maxDrawCount,
+                         (uint)stride);
++                    EndConditionalDraw();
+                 }
+             }
+             else
+@@ -551,6 +574,7 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+                 if (Gd.Capabilities.SupportsIndirectParameters)
+                 {
++                    BeginConditionalDraw();
+                     Gd.DrawIndirectCountApi.CmdDrawIndexedIndirectCount(
+                         CommandBuffer,
+                         buffer,
+@@ -559,16 +583,19 @@ namespace Ryujinx.Graphics.Vulkan
+                         (ulong)parameterBuffer.Offset,
+                         (uint)maxDrawCount,
+                         (uint)stride);
++                    EndConditionalDraw();
+                 }
+                 else
+                 {
+                     // Not fully correct, but we can't do much better if the host does not support indirect count.
++                    BeginConditionalDraw();
+                     Gd.Api.CmdDrawIndexedIndirect(
+                         CommandBuffer,
+                         buffer,
+                         (ulong)indirectBuffer.Offset,
+                         (uint)maxDrawCount,
+                         (uint)stride);
++                    EndConditionalDraw();
+                 }
+             }
+         }
+@@ -590,7 +617,9 @@ namespace Ryujinx.Graphics.Vulkan
+             ResumeTransformFeedbackInternal();
+             DrawCount++;
+ 
++            BeginConditionalDraw();
+             Gd.Api.CmdDrawIndirect(CommandBuffer, buffer, (ulong)indirectBuffer.Offset, 1, (uint)indirectBuffer.Size);
++            EndConditionalDraw();
+         }
+ 
+         public void DrawIndirectCount(BufferRange indirectBuffer, BufferRange parameterBuffer, int maxDrawCount, int stride)
+@@ -620,6 +649,7 @@ namespace Ryujinx.Graphics.Vulkan
+             ResumeTransformFeedbackInternal();
+             DrawCount++;
+ 
++            BeginConditionalDraw();
+             Gd.DrawIndirectCountApi.CmdDrawIndirectCount(
+                 CommandBuffer,
+                 buffer,
+@@ -628,6 +658,7 @@ namespace Ryujinx.Graphics.Vulkan
+                 (ulong)parameterBuffer.Offset,
+                 (uint)maxDrawCount,
+                 (uint)stride);
++            EndConditionalDraw();
+         }
+ 
+         public void DrawTexture(ITexture texture, ISampler sampler, Extents2DF srcRegion, Extents2DF dstRegion)
+@@ -1218,6 +1249,7 @@ namespace Ryujinx.Graphics.Vulkan
+             _newState.Internal.VertexBindingDescriptions[0] = new VertexInputBindingDescription(0, 0, VertexInputRate.Vertex);
+ 
+             int validCount = 1;
++            bool bindingsChanged = false;
+ 
+             BufferHandle lastHandle = default;
+             Auto<DisposableBuffer> lastBuffer = null;
+@@ -1244,10 +1276,15 @@ namespace Ryujinx.Graphics.Vulkan
+                         int binding = i + 1;
+                         int descriptorIndex = validCount++;
+ 
+-                        vertexBindingDescriptionsSpan[descriptorIndex] = new VertexInputBindingDescription(
+-                            (uint)binding,
+-                            (uint)vertexBuffer.Stride,
+-                            inputRate);
++                        ref VertexInputBindingDescription description = ref vertexBindingDescriptionsSpan[descriptorIndex];
++
++                        if (description.Binding != (uint)binding ||
++                            description.Stride != (uint)vertexBuffer.Stride ||
++                            description.InputRate != inputRate)
++                        {
++                            description = new VertexInputBindingDescription((uint)binding, (uint)vertexBuffer.Stride, inputRate);
++                            bindingsChanged = true;
++                        }
+ 
+                         int vbSize = vertexBuffer.Buffer.Size;
+ 
+@@ -1306,8 +1343,11 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+             _vertexBufferUpdater.Commit(Cbs);
+ 
+-            _newState.VertexBindingDescriptionsCount = (uint)validCount;
+-            SignalStateChange();
++            if (bindingsChanged || _newState.VertexBindingDescriptionsCount != (uint)validCount)
++            {
++                _newState.VertexBindingDescriptionsCount = (uint)validCount;
++                SignalStateChange();
++            }
+         }
+ 
+         public void SetViewports(ReadOnlySpan<Viewport> viewports)
+@@ -1696,9 +1736,27 @@ namespace Ryujinx.Graphics.Vulkan
+                     return false;
+                 }
+ 
+-                Auto<DisposablePipeline> pipeline = pbp == PipelineBindPoint.Compute
+-                    ? _newState.CreateComputePipeline(Gd, Device, _program, PipelineCache)
+-                    : _newState.CreateGraphicsPipeline(Gd, Device, _program, PipelineCache, _renderPass.Get(Cbs).Value);
++                Auto<DisposablePipeline> pipeline;
++
++                if (pbp == PipelineBindPoint.Compute)
++                {
++                    pipeline = _newState.CreateComputePipeline(Gd, Device, _program, PipelineCache);
++                }
++                else if (_lastGraphicsPipeline != null &&
++                         _lastGraphicsProgram == _program &&
++                         _lastGraphicsState.Equals(ref _newState.Internal))
++                {
++                    // The state was set again, but with the same values. Avoid hashing it to find the same pipeline.
++                    pipeline = _lastGraphicsPipeline;
++                }
++                else
++                {
++                    pipeline = _newState.CreateGraphicsPipeline(Gd, Device, _program, PipelineCache, _renderPass.Get(Cbs).Value);
++
++                    _lastGraphicsPipeline = pipeline;
++                    _lastGraphicsProgram = _program;
++                    _lastGraphicsState = _newState.Internal;
++                }
+ 
+                 if (pipeline == null)
+                 {
+@@ -1759,6 +1817,14 @@ namespace Ryujinx.Graphics.Vulkan
+             }
+         }
+ 
++        protected virtual void BeginConditionalDraw()
++        {
++        }
++
++        protected virtual void EndConditionalDraw()
++        {
++        }
++
+         protected virtual void SignalRenderPassEnd()
+         {
+         }
+diff --git a/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs b/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs
+index b948f8f..209d802 100644
+--- a/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs
++++ b/src/Ryujinx.Graphics.Vulkan/PipelineFull.cs
+@@ -11,7 +11,13 @@ namespace Ryujinx.Graphics.Vulkan
+         private const ulong MinByteWeightForFlush = 256 * 1024 * 1024; // MiB
+ 
+         private readonly List<(QueryPool, bool)> _activeQueries;
++        // Number of frames that a query result used by the GPU as condition is kept alive.
++        private const ulong ConditionalRenderReleaseFrames = 4;
++
+         private CounterQueueEvent _activeConditionalRender;
++        private bool _conditionalRenderInverted;
++        private readonly Queue<CounterQueueEvent> _conditionalRenderEvents = new();
++        private ulong _frame = 1;
+ 
+         private readonly List<BufferedQuery> _pendingQueryCopies;
+         private readonly List<BufferHolder> _activeBufferMirrors;
+@@ -32,14 +38,41 @@ namespace Ryujinx.Graphics.Vulkan
+             IsMainPipeline = true;
+         }
+ 
+-        private void CopyPendingQuery()
++        private unsafe void CopyPendingQuery()
+         {
++            if (_pendingQueryCopies.Count == 0)
++            {
++                return;
++            }
++
+             foreach (BufferedQuery query in _pendingQueryCopies)
+             {
+                 query.PoolCopy(Cbs);
+             }
+ 
+             _pendingQueryCopies.Clear();
++
++            if (Gd.Capabilities.SupportsConditionalRendering)
++            {
++                MemoryBarrier memoryBarrier = new()
++                {
++                    SType = StructureType.MemoryBarrier,
++                    SrcAccessMask = AccessFlags.TransferWriteBit,
++                    DstAccessMask = AccessFlags.ConditionalRenderingReadBitExt,
++                };
++
++                Gd.Api.CmdPipelineBarrier(
++                    CommandBuffer,
++                    PipelineStageFlags.TransferBit,
++                    PipelineStageFlags.ConditionalRenderingBitExt,
++                    0,
++                    1,
++                    in memoryBarrier,
++                    0,
++                    null,
++                    0,
++                    null);
++            }
+         }
+ 
+         public void ClearRenderTargetColor(int index, int layer, int layerCount, uint componentMask, ColorF color)
+@@ -122,17 +155,81 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         public void EndHostConditionalRendering()
+         {
+-            if (Gd.Capabilities.SupportsConditionalRendering)
++            if (_activeConditionalRender != null && !Gd.Capabilities.SupportsConditionalRendering)
+             {
+-                // Gd.ConditionalRenderingApi.CmdEndConditionalRendering(CommandBuffer);
++                _activeConditionalRender.ReleaseHostAccess();
+             }
+-            else
++
++            // If the host evaluates the condition, the event is released a few frames later, once the GPU is done with it.
++            _activeConditionalRender = null;
++        }
++
++        protected override unsafe void BeginConditionalDraw()
++        {
++            if (_activeConditionalRender != null && Gd.Capabilities.SupportsConditionalRendering)
+             {
+-                // throw new NotSupportedException();
++                ConditionalRenderingBeginInfoEXT conditionalRenderingBeginInfo = new()
++                {
++                    SType = StructureType.ConditionalRenderingBeginInfoExt,
++                    Buffer = _activeConditionalRender.GetBuffer().Get(Cbs, 0, sizeof(long)).Value,
++                    Flags = _conditionalRenderInverted ? ConditionalRenderingFlagsEXT.InvertedBitExt : 0,
++                };
++
++                Gd.ConditionalRenderingApi.CmdBeginConditionalRendering(CommandBuffer, in conditionalRenderingBeginInfo);
+             }
++        }
+ 
+-            _activeConditionalRender?.ReleaseHostAccess();
+-            _activeConditionalRender = null;
++        protected override void EndConditionalDraw()
++        {
++            if (_activeConditionalRender != null && Gd.Capabilities.SupportsConditionalRendering)
++            {
++                Gd.ConditionalRenderingApi.CmdEndConditionalRendering(CommandBuffer);
++            }
++        }
++
++        private void SetConditionalRender(CounterQueueEvent evt, bool isEqual)
++        {
++            _activeConditionalRender = evt;
++            _conditionalRenderInverted = isEqual;
++
++            if (!Gd.Capabilities.SupportsConditionalRendering)
++            {
++                return;
++            }
++
++            if (evt.LastHostUse == 0)
++            {
++                _conditionalRenderEvents.Enqueue(evt);
++            }
++
++            evt.LastHostUse = _frame;
++
++            // The result must be on the buffer before the GPU can use it.
++            if (_pendingQueryCopies.Contains(evt.Query))
++            {
++                EndRenderPass();
++                CopyPendingQuery();
++            }
++        }
++
++        public void ReleaseConditionalRenderEvents()
++        {
++            _frame++;
++
++            for (int count = _conditionalRenderEvents.Count; count > 0; count--)
++            {
++                CounterQueueEvent evt = _conditionalRenderEvents.Dequeue();
++
++                if (_frame - evt.LastHostUse > ConditionalRenderReleaseFrames)
++                {
++                    evt.LastHostUse = 0;
++                    evt.ReleaseHostAccess();
++                }
++                else
++                {
++                    _conditionalRenderEvents.Enqueue(evt);
++                }
++            }
+         }
+ 
+         public bool TryHostConditionalRendering(ICounterEvent value, ulong compare, bool isEqual)
+@@ -140,7 +237,7 @@ namespace Ryujinx.Graphics.Vulkan
+             // Compare an event and a constant value.
+             if (value is CounterQueueEvent evt)
+             {
+-                // Easy host conditional rendering when the check matches what GL can do:
++                // Easy host conditional rendering when the check matches what the host can do:
+                 //  - Event is of type samples passed.
+                 //  - Result is not a combination of multiple queries.
+                 //  - Comparing against 0.
+@@ -155,22 +252,7 @@ namespace Ryujinx.Graphics.Vulkan
+                         return false;
+                     }
+ 
+-                    if (Gd.Capabilities.SupportsConditionalRendering)
+-                    {
+-                        // var buffer = evt.GetBuffer().Get(Cbs, 0, sizeof(long)).Value;
+-                        // var flags = isEqual ? ConditionalRenderingFlagsEXT.InvertedBitExt : 0;
+-
+-                        // var conditionalRenderingBeginInfo = new ConditionalRenderingBeginInfoEXT
+-                        // {
+-                        //     SType = StructureType.ConditionalRenderingBeginInfoExt,
+-                        //     Buffer = buffer,
+-                        //     Flags = flags,
+-                        // };
+-
+-                        // Gd.ConditionalRenderingApi.CmdBeginConditionalRendering(CommandBuffer, conditionalRenderingBeginInfo);
+-                    }
+-
+-                    _activeConditionalRender = evt;
++                    SetConditionalRender(evt, isEqual);
+                     return true;
+                 }
+             }
+@@ -183,6 +265,21 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         public bool TryHostConditionalRendering(ICounterEvent value, ICounterEvent compare, bool isEqual)
+         {
++            if (Gd.Capabilities.SupportsConditionalRendering &&
++                value is CounterQueueEvent a && compare is CounterQueueEvent b &&
++                a.Type == CounterType.SamplesPassed && b.Type == CounterType.SamplesPassed)
++            {
++                // If the counters are consecutive, the difference between them is the result of the last query alone.
++                CounterQueueEvent last = a.Sequence > b.Sequence ? a : b;
++                CounterQueueEvent first = a.Sequence > b.Sequence ? b : a;
++
++                if (last.Sequence == first.Sequence + 1 && !last.ClearCounter && last.ReserveForHostAccess())
++                {
++                    SetConditionalRender(last, isEqual);
++                    return true;
++                }
++            }
++
+             FlushPendingQuery(); // The thread will be stalled manually flushing the counter, so flush commands now.
+             return false;
+         }
+diff --git a/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueue.cs b/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueue.cs
+index 84e75be..b1fce16 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueue.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueue.cs
+@@ -17,10 +17,13 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+         public CounterType Type { get; }
+         public bool Disposed { get; private set; }
+ 
++        public bool SupportsConditionalRendering => _gd.Capabilities.SupportsConditionalRendering;
++
+         private readonly Queue<CounterQueueEvent> _events = new();
+         private CounterQueueEvent _current;
+ 
+         private ulong _accumulatedCounter;
++        private ulong _sequence;
+         private int _waiterCount;
+ 
+         private readonly Lock _lock = new();
+@@ -49,7 +52,7 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+                 _queryPool.Enqueue(new BufferedQuery(_gd, _device, _pipeline, type, gd.IsAmdWindows));
+             }
+ 
+-            _current = new CounterQueueEvent(this, type, 0);
++            _current = new CounterQueueEvent(this, type, 0, 0);
+ 
+             _consumerThread = new Thread(EventConsumer) { Name = "CPU.CounterQueue." + (int)type };
+             _consumerThread.Start();
+@@ -161,7 +164,7 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+ 
+                 result = _current;
+ 
+-                _current = new CounterQueueEvent(this, Type, lastDrawIndex);
++                _current = new CounterQueueEvent(this, Type, lastDrawIndex, ++_sequence);
+             }
+ 
+             _queuedEvent.Set();
+diff --git a/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueueEvent.cs b/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueueEvent.cs
+index 0bac3be..df6b232 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueueEvent.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Queries/CounterQueueEvent.cs
+@@ -15,6 +15,12 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+         public bool Invalid { get; set; }
+ 
+         public ulong DrawIndex { get; }
++        public ulong Sequence { get; }
++
++        /// <summary>
++        /// Frame where the result was last used as condition by the GPU. Only valid while reserved for host access.
++        /// </summary>
++        public ulong LastHostUse { get; set; }
+ 
+         private readonly CounterQueue _queue;
+         private readonly BufferedQuery _counter;
+@@ -23,10 +29,11 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+         private int _refCount = 1; // Starts with a reference from the counter queue.
+ 
+         private readonly Lock _lock = new();
++        private readonly Lock _reserveLock = new();
+         private ulong _result = ulong.MaxValue;
+         private double _divisor = 1f;
+ 
+-        public CounterQueueEvent(CounterQueue queue, CounterType type, ulong drawIndex)
++        public CounterQueueEvent(CounterQueue queue, CounterType type, ulong drawIndex, ulong sequence)
+         {
+             _queue = queue;
+ 
+@@ -34,10 +41,13 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+             Type = type;
+ 
+             DrawIndex = drawIndex;
++            Sequence = sequence;
+ 
+             _counter.Begin(_queue.ResetSequence);
+         }
+ 
++        public BufferedQuery Query => _counter;
++
+         public Auto<DisposableBuffer> GetBuffer()
+         {
+             return _counter.GetBuffer();
+@@ -121,33 +131,41 @@ namespace Ryujinx.Graphics.Vulkan.Queries
+ 
+         public bool ReserveForHostAccess()
+         {
+-            if (_hostAccessReserved)
++            lock (_reserveLock)
+             {
+-                return true;
+-            }
++                if (_hostAccessReserved)
++                {
++                    return true;
++                }
+ 
+-            if (IsValueAvailable())
+-            {
+-                return false;
+-            }
++                // When the GPU evaluates the condition, it reads the result buffer. The value on it is valid
++                // for as long as the query object was not returned to the pool, even if the result is already available.
++                if (!_queue.SupportsConditionalRendering && IsValueAvailable())
++                {
++                    return false;
++                }
+ 
+-            if (Interlocked.Increment(ref _refCount) == 1)
+-            {
+-                Interlocked.Decrement(ref _refCount);
++                if (Interlocked.Increment(ref _refCount) == 1)
++                {
++                    Interlocked.Decrement(ref _refCount);
+ 
+-                return false;
+-            }
++                    return false;
++                }
+ 
+-            _hostAccessReserved = true;
++                _hostAccessReserved = true;
+ 
+-            return true;
++                return true;
++            }
+         }
+ 
+         public void ReleaseHostAccess()
+         {
+-            _hostAccessReserved = false;
++            lock (_reserveLock)
++            {
++                _hostAccessReserved = false;
+ 
+-            DecrementRefCount();
++                DecrementRefCount();
++            }
+         }
+ 
+         private void DisposeInternal()
+diff --git a/src/Ryujinx.Graphics.Vulkan/TextureArray.cs b/src/Ryujinx.Graphics.Vulkan/TextureArray.cs
+index 8971e1e..dcf13fd 100644
+--- a/src/Ryujinx.Graphics.Vulkan/TextureArray.cs
++++ b/src/Ryujinx.Graphics.Vulkan/TextureArray.cs
+@@ -18,6 +18,8 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         private readonly TextureRef[] _textureRefs;
+         private readonly TextureBuffer[] _bufferTextureRefs;
++        private readonly int[] _bufferViewSequences;
++        private int _bufferTexturesCount;
+ 
+         private readonly DescriptorImageInfo[] _textures;
+         private readonly BufferView[] _bufferTextures;
+@@ -37,6 +39,7 @@ namespace Ryujinx.Graphics.Vulkan
+             {
+                 _bufferTextureRefs = new TextureBuffer[size];
+                 _bufferTextures = new BufferView[size];
++                _bufferViewSequences = new int[size];
+             }
+             else
+             {
+@@ -79,31 +82,59 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         public void SetTextures(int index, ITexture[] textures)
+         {
++            if (_isBuffer)
++            {
++                SetBufferTextures(index, textures);
++
++                return;
++            }
++
+             for (int i = 0; i < textures.Length; i++)
+             {
+                 ITexture texture = textures[i];
+ 
+-                if (texture is TextureBuffer textureBuffer)
+-                {
+-                    _bufferTextureRefs[index + i] = textureBuffer;
+-                }
+-                else if (texture is TextureView view)
++                if (texture is TextureView view)
+                 {
+                     _textureRefs[index + i].Storage = view.Storage;
+                     _textureRefs[index + i].View = view.GetImageView();
+                 }
+-                else if (!_isBuffer)
++                else
+                 {
+                     _textureRefs[index + i].Storage = null;
+                     _textureRefs[index + i].View = default;
+                 }
+-                else
++            }
++
++            SetDirty();
++        }
++
++        private void SetBufferTextures(int index, ITexture[] textures)
++        {
++            bool modified = false;
++
++            for (int i = 0; i < textures.Length; i++)
++            {
++                TextureBuffer texture = textures[i] as TextureBuffer;
++                int sequence = texture?.ViewSequence ?? 0;
++
++                if (_bufferTextureRefs[index + i] != texture || _bufferViewSequences[index + i] != sequence)
+                 {
+-                    _bufferTextureRefs[index + i] = null;
++                    _bufferTextureRefs[index + i] = texture;
++                    _bufferViewSequences[index + i] = sequence;
++                    modified = true;
++                }
++
++                if (texture != null)
++                {
++                    _bufferTexturesCount = Math.Max(_bufferTexturesCount, index + i + 1);
+                 }
+             }
+ 
+-            SetDirty();
++            // Updating the descriptors is slow for large arrays, so only do that if something changed.
++            if (modified)
++            {
++                SetDirty();
++            }
+         }
+ 
+         private void SetDirty()
+@@ -193,7 +224,8 @@ namespace Ryujinx.Graphics.Vulkan
+         {
+             Span<BufferView> bufferTextures = _bufferTextures;
+ 
+-            for (int i = 0; i < bufferTextures.Length; i++)
++            // Everything past the last buffer texture ever set is always null.
++            for (int i = 0; i < _bufferTexturesCount; i++)
+             {
+                 bufferTextures[i] = _bufferTextureRefs[i]?.GetBufferView(cbs, false) ?? default;
+             }
+diff --git a/src/Ryujinx.Graphics.Vulkan/TextureBuffer.cs b/src/Ryujinx.Graphics.Vulkan/TextureBuffer.cs
+index 8a2cd21..8811bd3 100644
+--- a/src/Ryujinx.Graphics.Vulkan/TextureBuffer.cs
++++ b/src/Ryujinx.Graphics.Vulkan/TextureBuffer.cs
+@@ -17,6 +17,11 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         private int _bufferCount;
+ 
++        /// <summary>
++        /// Number that changes every time the buffer view is released, and descriptors using it must be updated.
++        /// </summary>
++        public int ViewSequence { get; private set; }
++
+         public int Width { get; }
+         public int Height { get; }
+ 
+@@ -67,6 +72,11 @@ namespace Ryujinx.Graphics.Vulkan
+             throw new NotImplementedException();
+         }
+ 
++        public void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            throw new NotImplementedException();
++        }
++
+         public void Release()
+         {
+             if (_gd.Textures.Remove(this))
+@@ -79,6 +89,7 @@ namespace Ryujinx.Graphics.Vulkan
+         {
+             _bufferView?.Dispose();
+             _bufferView = null;
++            ViewSequence++;
+         }
+ 
+         /// <inheritdoc/>
+diff --git a/src/Ryujinx.Graphics.Vulkan/TextureView.cs b/src/Ryujinx.Graphics.Vulkan/TextureView.cs
+index b6c0b83..9894eb3 100644
+--- a/src/Ryujinx.Graphics.Vulkan/TextureView.cs
++++ b/src/Ryujinx.Graphics.Vulkan/TextureView.cs
+@@ -668,6 +668,65 @@ namespace Ryujinx.Graphics.Vulkan
+             return PinnedSpan<byte>.UnsafeFromSpan(GetData(resources.GetPool(), resources.GetFlushBuffer(), layer, level));
+         }
+ 
++        public void CopyTo(BufferRange range, int layer, int level, Rectangle<int> region, int stride)
++        {
++            _gd.PipelineInternal.EndRenderPass();
++            CommandBufferScoped cbs = _gd.PipelineInternal.CurrentCommandBuffer;
++
++            int size = (region.Height - 1) * stride + region.Width * Info.BytesPerPixel;
++
++            Image image = GetImage().Get(cbs).Value;
++            VkBuffer buffer = _gd.BufferManager.GetBuffer(cbs.CommandBuffer, range.Handle, range.Offset, size, true).Get(cbs, range.Offset, size, true).Value;
++
++            BufferHolder.InsertBufferBarrier(
++                _gd,
++                cbs.CommandBuffer,
++                buffer,
++                BufferHolder.DefaultAccessFlags,
++                AccessFlags.TransferWriteBit,
++                PipelineStageFlags.AllCommandsBit,
++                PipelineStageFlags.TransferBit,
++                range.Offset,
++                size);
++
++            ImageAspectFlags aspectFlags = Info.Format.ConvertAspectFlags();
++
++            InsertImageBarrier(
++                _gd.Api,
++                cbs.CommandBuffer,
++                image,
++                TextureStorage.DefaultAccessMask,
++                AccessFlags.TransferReadBit,
++                PipelineStageFlags.AllCommandsBit,
++                PipelineStageFlags.TransferBit,
++                aspectFlags,
++                FirstLayer + layer,
++                FirstLevel + level,
++                1,
++                1);
++
++            BufferImageCopy copy = new(
++                (ulong)range.Offset,
++                (uint)(stride / Info.BytesPerPixel),
++                (uint)region.Height,
++                new ImageSubresourceLayers(aspectFlags, (uint)(FirstLevel + level), (uint)(FirstLayer + layer), 1),
++                new Offset3D(region.X, region.Y, 0),
++                new Extent3D((uint)region.Width, (uint)region.Height, 1));
++
++            _gd.Api.CmdCopyImageToBuffer(cbs.CommandBuffer, image, ImageLayout.General, buffer, 1, in copy);
++
++            BufferHolder.InsertBufferBarrier(
++                _gd,
++                cbs.CommandBuffer,
++                buffer,
++                AccessFlags.TransferWriteBit,
++                BufferHolder.DefaultAccessFlags,
++                PipelineStageFlags.TransferBit,
++                PipelineStageFlags.AllCommandsBit,
++                range.Offset,
++                size);
++        }
++
+         public void CopyTo(BufferRange range, int layer, int level, int stride)
+         {
+             _gd.PipelineInternal.EndRenderPass();
+diff --git a/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs b/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
+index 9cd8f90..8b113ca 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs
+@@ -438,6 +438,20 @@ namespace Ryujinx.Graphics.Vulkan
+                 pExtendedFeatures = &featuresTransformFeedback;
+             }
+ 
++            PhysicalDeviceConditionalRenderingFeaturesEXT featuresConditionalRendering;
++
++            if (physicalDevice.IsDeviceExtensionPresent(ExtConditionalRendering.ExtensionName))
++            {
++                featuresConditionalRendering = new PhysicalDeviceConditionalRenderingFeaturesEXT
++                {
++                    SType = StructureType.PhysicalDeviceConditionalRenderingFeaturesExt,
++                    PNext = pExtendedFeatures,
++                    ConditionalRendering = true, // Must be supported if the extension is present.
++                };
++
++                pExtendedFeatures = &featuresConditionalRendering;
++            }
++
+             PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT featuresPrimitiveTopologyListRestart;
+ 
+             if (physicalDevice.IsDeviceExtensionPresent("VK_EXT_primitive_topology_list_restart"))
+diff --git a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+index 62fa4b4..0c50b7b 100644
+--- a/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
++++ b/src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs
+@@ -802,6 +802,7 @@ namespace Ryujinx.Graphics.Vulkan
+                 supportsViewportMask: Capabilities.SupportsViewportArray2,
+                 supportsViewportSwizzle: false,
+                 supportsIndirectParameters: true,
++                supportsCounterConditionalRendering: Capabilities.SupportsConditionalRendering,
+                 supportsDepthClipControl: Capabilities.SupportsDepthClipControl,
+                 uniformBufferSetIndex: PipelineBase.UniformSetIndex,
+                 storageBufferSetIndex: PipelineBase.StorageSetIndex,
+@@ -1073,7 +1074,11 @@ namespace Ryujinx.Graphics.Vulkan
+ 
+         public void Screenshot()
+         {
+-            _window.ScreenCaptureRequested = true;
++            // The window only exists after the surface was created.
++            if (_window != null)
++            {
++                _window.ScreenCaptureRequested = true;
++            }
+         }
+ 
+         public void OnScreenCaptured(ScreenCaptureImageInfo bitmap)
+diff --git a/src/Ryujinx.Graphics.Vulkan/Window.cs b/src/Ryujinx.Graphics.Vulkan/Window.cs
+index eb8d433..d3fbe1b 100644
+--- a/src/Ryujinx.Graphics.Vulkan/Window.cs
++++ b/src/Ryujinx.Graphics.Vulkan/Window.cs
+@@ -312,6 +312,7 @@ namespace Ryujinx.Graphics.Vulkan
+         public unsafe override void Present(ITexture texture, ImageCrop crop, Action swapBuffersCallback)
+         {
+             _gd.PipelineInternal.AutoFlush.Present();
++            _gd.PipelineInternal.ReleaseConditionalRenderEvents();
+ 
+             uint nextImage = 0;
+             int semaphoreIndex = _frameIndex++ % _imageAvailableSemaphores.Length;
+diff --git a/src/Ryujinx.Horizon/Sdk/Hid/Types/HidDevices/NpadDevices.cs b/src/Ryujinx.Horizon/Sdk/Hid/Types/HidDevices/NpadDevices.cs
+index f334099..a716f49 100644
+--- a/src/Ryujinx.Horizon/Sdk/Hid/Types/HidDevices/NpadDevices.cs
++++ b/src/Ryujinx.Horizon/Sdk/Hid/Types/HidDevices/NpadDevices.cs
+@@ -17,8 +17,14 @@ namespace Ryujinx.Horizon.Sdk.Hid.Types.HidDevices
+     public class NpadDevices : BaseDevice, IDisposable
+     {
+         private const int NoMatchNotifyFrequencyMs = 2000;
++
++        // The controllers send a motion sensor sample every 5 milliseconds.
++        private const long SixAxisSamplePeriodNs = 5_000_000;
++        private const long SixAxisMaxPendingSamples = 16;
++
+         public int ActiveCount { get; private set; }
+         private long _lastNotifyTimestamp;
++        private long _lastSixAxisTimestamp;
+ 
+         public const int MaxControllers = 9; // Players 1-8 and Handheld
+         private NpadStyleTag[] _configuredTypes;
+@@ -457,6 +463,29 @@ namespace Ryujinx.Horizon.Sdk.Hid.Types.HidDevices
+         }
+ 
+         public void UpdateSixAxis(IList<SixAxisInput> states)
++        {
++            // Games integrate the sensor values over time, and detect lost samples.
++            // This is called at an irregular interval, so write as many samples as the hardware would have sent since the last call.
++            long timestamp = PerformanceCounter.ElapsedNanoseconds;
++            long samples = (timestamp - _lastSixAxisTimestamp) / SixAxisSamplePeriodNs;
++
++            if (samples > SixAxisMaxPendingSamples)
++            {
++                samples = SixAxisMaxPendingSamples;
++                _lastSixAxisTimestamp = timestamp;
++            }
++            else
++            {
++                _lastSixAxisTimestamp += samples * SixAxisSamplePeriodNs;
++            }
++
++            for (long i = 0; i < samples; i++)
++            {
++                WriteSixAxisSample(states);
++            }
++        }
++
++        private void WriteSixAxisSample(IList<SixAxisInput> states)
+         {
+             Span<bool> updated = stackalloc bool[10];
+ 
+@@ -466,11 +495,11 @@ namespace Ryujinx.Horizon.Sdk.Hid.Types.HidDevices
+ 
+                 if (SetSixAxisState(states[i]))
+                 {
+-                    i++;
+-
+-                    if (i >= states.Count)
++                    // The right Joy-Con only has its own state if the controller is configured as a Joy-Con pair.
++                    // If the game requires a pair, but another controller type is configured, use the same state for both.
++                    if (i + 1 < states.Count && states[i + 1].PlayerId == states[i].PlayerId)
+                     {
+-                        return;
++                        i++;
+                     }
+ 
+                     SetSixAxisState(states[i], true);
+@@ -549,6 +578,7 @@ namespace Ryujinx.Horizon.Sdk.Hid.Types.HidDevices
+ 
+             SixAxisSensorState newState = new()
+             {
++                DeltaTime = (ulong)SixAxisSamplePeriodNs,
+                 Acceleration = accel,
+                 AngularVelocity = gyro,
+                 Angle = rotation,
+diff --git a/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocket.cs b/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocket.cs
+index 04fd6a3..3f77a90 100644
+--- a/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocket.cs
++++ b/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocket.cs
+@@ -20,7 +20,21 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+         public ProtocolType ProtocolType => Socket.ProtocolType;
+ 
+-        public bool Blocking { get => Socket.Blocking; set => Socket.Blocking = value; }
++        public bool Blocking
++        {
++            get => Socket.Blocking;
++            set
++            {
++                try
++                {
++                    Socket.Blocking = value;
++                }
++                catch (ObjectDisposedException)
++                {
++                    // The guest closed the socket from another thread, there is nothing left to configure.
++                }
++            }
++        }
+ 
+         public nint Handle => nint.Zero;
+ 
+@@ -109,6 +123,13 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                newSocket = null;
++
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError Bind(IPEndPoint localEndPoint)
+@@ -126,6 +147,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public void Close()
+@@ -157,6 +183,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                     
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public void Disconnect()
+@@ -188,6 +219,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public bool Poll(int microSeconds, SelectMode mode)
+@@ -209,6 +245,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError Receive(out int receiveSize, Span<byte> buffer, BsdSocketFlags flags)
+@@ -240,6 +281,13 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+                 result = WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                receiveSize = -1;
++
++                result = LinuxError.EBADF;
++            }
+ 
+             if (shouldBlockAfterOperation)
+             {
+@@ -290,6 +338,13 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+                 result = WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                receiveSize = -1;
++
++                result = LinuxError.EBADF;
++            }
+ 
+             if (shouldBlockAfterOperation)
+             {
+@@ -315,6 +370,13 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                sendSize = -1;
++
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError SendTo(out int sendSize, ReadOnlySpan<byte> buffer, int size, BsdSocketFlags flags, IPEndPoint remoteEndPoint)
+@@ -333,6 +395,13 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+ 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                sendSize = -1;
++
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError GetSocketOption(BsdSocketOption option, SocketOptionLevel level, Span<byte> optionValue)
+@@ -370,6 +439,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError SetSocketOption(BsdSocketOption option, SocketOptionLevel level, ReadOnlySpan<byte> optionValue)
+@@ -418,6 +492,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError Read(out int readSize, Span<byte> buffer)
+@@ -552,6 +631,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+ 
+         public LinuxError SendMMsg(out int vlen, BsdMMsgHdr message, BsdSocketFlags flags)
+@@ -592,6 +676,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed the socket from another thread while it was in use.
++                return LinuxError.EBADF;
++            }
+         }
+     }
+ }
+diff --git a/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocketPollManager.cs b/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocketPollManager.cs
+index 5f76fbd..229574b 100644
+--- a/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocketPollManager.cs
++++ b/src/Ryujinx.Horizon/Sdk/Socket/Impl/ManagedSocketPollManager.cs
+@@ -1,6 +1,7 @@
+ using Ryujinx.Common.Logging;
+ using Ryujinx.Horizon.Sdk.Socket.Types;
+ using Ryujinx.Horizon.Services.Sockets.Bsd.Proxy;
++using System;
+ using System.Collections.Generic;
+ using System.Net.Sockets;
+ 
+@@ -80,6 +81,11 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+             {
+                 return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
+             }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed one of the sockets from another thread.
++                return LinuxError.EBADF;
++            }
+ 
+             foreach (PollEvent evnt in events)
+             {
+@@ -150,7 +156,19 @@ namespace Ryujinx.Horizon.Sdk.Socket.Impl
+                 }
+             }
+ 
+-            SocketHelpers.Select(readEvents, writeEvents, errorEvents, timeout);
++            try
++            {
++                SocketHelpers.Select(readEvents, writeEvents, errorEvents, timeout);
++            }
++            catch (SocketException exception)
++            {
++                return WinSockHelper.ConvertError((WsaError)exception.ErrorCode);
++            }
++            catch (ObjectDisposedException)
++            {
++                // The guest closed one of the sockets from another thread.
++                return LinuxError.EBADF;
++            }
+ 
+             updatedCount = readEvents.Count + writeEvents.Count + errorEvents.Count;
+ 
+diff --git a/src/Ryujinx.Horizon/Services/Ngc/Ngc/Ipc/Service.cs b/src/Ryujinx.Horizon/Services/Ngc/Ngc/Ipc/Service.cs
+index e9d5add..ea723e2 100644
+--- a/src/Ryujinx.Horizon/Services/Ngc/Ngc/Ipc/Service.cs
++++ b/src/Ryujinx.Horizon/Services/Ngc/Ngc/Ipc/Service.cs
+@@ -63,5 +63,27 @@ namespace Ryujinx.Horizon.Services.Ngc.Ngc.Ipc
+                 return _profanityFilter.Reload();
+             }
+         }
++
++        // [21.0.0+] Check2 / Mask2: same IPC layout as Check / Mask.
++        [CmifCommand(4)]
++        public Result Check2(
++            out uint checkMask,
++            [Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> text,
++            uint regionMask,
++            ProfanityFilterOption option)
++        {
++            return Check(out checkMask, text, regionMask, option);
++        }
++
++        [CmifCommand(5)]
++        public Result Mask2(
++            out int maskedWordsCount,
++            [Buffer(HipcBufferFlags.Out | HipcBufferFlags.MapAlias)] Span<byte> filteredText,
++            [Buffer(HipcBufferFlags.In | HipcBufferFlags.MapAlias)] ReadOnlySpan<byte> text,
++            uint regionMask,
++            ProfanityFilterOption option)
++        {
++            return Mask(out maskedWordsCount, filteredText, text, regionMask, option);
++        }
+     }
+ }
+diff --git a/src/Ryujinx.Input/HLE/TouchScreenManager.cs b/src/Ryujinx.Input/HLE/TouchScreenManager.cs
+index 4109e92..731d8ff 100644
+--- a/src/Ryujinx.Input/HLE/TouchScreenManager.cs
++++ b/src/Ryujinx.Input/HLE/TouchScreenManager.cs
+@@ -25,7 +25,7 @@ namespace Ryujinx.Input.HLE
+                 if (_wasClicking && !isClicking)
+                 {
+                     MouseStateSnapshot snapshot = IMouse.GetMouseStateSnapshot(_mouse);
+-                    Vector2 touchPosition = IMouse.GetScreenPosition(snapshot.Position, _mouse.ClientSize, aspectRatio);
++                    Vector2 touchPosition = GetTouchPosition(snapshot.Position, aspectRatio);
+ 
+                     TouchPoint currentPoint = new()
+                     {
+@@ -54,7 +54,7 @@ namespace Ryujinx.Input.HLE
+             if (aspectRatio > 0)
+             {
+                 MouseStateSnapshot snapshot = IMouse.GetMouseStateSnapshot(_mouse);
+-                Vector2 touchPosition = IMouse.GetScreenPosition(snapshot.Position, _mouse.ClientSize, aspectRatio);
++                Vector2 touchPosition = GetTouchPosition(snapshot.Position, aspectRatio);
+ 
+                 TouchAttribute attribute = TouchAttribute.None;
+ 
+@@ -90,6 +90,25 @@ namespace Ryujinx.Input.HLE
+             return false;
+         }
+ 
++        private Vector2 GetTouchPosition(Vector2 mousePosition, float aspectRatio)
++        {
++            Vector2 position = IMouse.GetScreenPosition(mousePosition, _mouse.ClientSize, aspectRatio);
++
++            return ScaleToDockedResolution() ? position * 1.5f : position;
++        }
++
++        /// <summary>
++        /// The touch panel always reports 1280x720 coordinates, and can't be used on the console while it is docked.
++        /// A few games compare the position with their docked 1920x1080 UI without converting it, so touches end up at 2/3 of the real position.
++        /// </summary>
++        private static bool ScaleToDockedResolution()
++        {
++            Switch device = Switch.Current;
++
++            return device?.System?.State.DockedMode == true && device.Processes?.ActiveApplication?.ProgramIdText is
++                "01007e301aa90000"; // Professor Layton and the New World of Steam
++        }
++
+         public void Dispose()
+         {
+             GC.SuppressFinalize(this);
+diff --git a/src/Ryujinx.Memory/Tracking/ConcurrentBitmap.cs b/src/Ryujinx.Memory/Tracking/ConcurrentBitmap.cs
+index b588b0a..bff7a12 100644
+--- a/src/Ryujinx.Memory/Tracking/ConcurrentBitmap.cs
++++ b/src/Ryujinx.Memory/Tracking/ConcurrentBitmap.cs
+@@ -138,6 +138,18 @@ namespace Ryujinx.Memory.Tracking
+             }
+         }
+ 
++        /// <summary>
++        /// Set a bit at a specific index to true, and get the value that it had before as a single atomic operation.
++        /// </summary>
++        /// <param name="bit">The bit index to set</param>
++        /// <returns>True if the bit was already set, false otherwise</returns>
++        public bool TestAndSet(int bit)
++        {
++            long wordMask = 1L << (bit & IntMask);
++
++            return (Interlocked.Or(ref Masks[bit >> IntShift], wordMask) & wordMask) != 0;
++        }
++
+         /// <summary>
+         /// Clear the bitmap entirely, setting all bits to 0.
+         /// </summary>
+diff --git a/src/Ryujinx.Memory/Tracking/MemoryTracking.cs b/src/Ryujinx.Memory/Tracking/MemoryTracking.cs
+index cb144a0..d2bf9dc 100644
+--- a/src/Ryujinx.Memory/Tracking/MemoryTracking.cs
++++ b/src/Ryujinx.Memory/Tracking/MemoryTracking.cs
+@@ -27,7 +27,7 @@ namespace Ryujinx.Memory.Tracking
+         /// This lock must be obtained when traversing or updating the region-handle hierarchy.
+         /// It is not required when reading dirty flags.
+         /// </summary>
+-        internal object TrackingLock = new();
++        internal readonly System.Threading.Lock TrackingLock = new();
+ 
+         /// <summary>
+         /// Create a new tracking structure for the given "physical" memory block,
+diff --git a/src/Ryujinx.Memory/Tracking/RegionHandle.cs b/src/Ryujinx.Memory/Tracking/RegionHandle.cs
+index f0edee3..cdff74f 100644
+--- a/src/Ryujinx.Memory/Tracking/RegionHandle.cs
++++ b/src/Ryujinx.Memory/Tracking/RegionHandle.cs
+@@ -231,6 +231,7 @@ namespace Ryujinx.Memory.Tracking
+         /// <summary>
+         /// Clear the volatile state of this handle.
+         /// </summary>
++
+         private void ClearVolatile()
+         {
+             _volatileCount = 0;
+@@ -278,7 +279,7 @@ namespace Ryujinx.Memory.Tracking
+                 }
+ 
+                 // Temporarily release the tracking lock while we're running the action.
+-                Monitor.Exit(_tracking.TrackingLock);
++                _tracking.TrackingLock.Exit();
+ 
+                 try
+                 {
+@@ -293,15 +294,15 @@ namespace Ryujinx.Memory.Tracking
+                 }
+                 finally
+                 {
+-                    Monitor.Enter(_tracking.TrackingLock);
++                    _tracking.TrackingLock.Enter();
+                 }
+             }
+ 
+             if (write)
+             {
+-                bool oldDirty = Dirty;
+-                Dirty = true;
+-                if (!oldDirty)
++                // The flag must be tested and set at once. If it was cleared by a reprotect between both operations,
++                // the dirty event would be skipped, and as the flag remains set, it would never be fired again.
++                if (!Bitmap.TestAndSet(DirtyBit))
+                 {
+                     OnDirty?.Invoke();
+                 }
+diff --git a/src/Ryujinx.Memory/WindowsShared/PlaceholderManager.cs b/src/Ryujinx.Memory/WindowsShared/PlaceholderManager.cs
+index 4d85fa4..cb85e1d 100644
+--- a/src/Ryujinx.Memory/WindowsShared/PlaceholderManager.cs
++++ b/src/Ryujinx.Memory/WindowsShared/PlaceholderManager.cs
+@@ -19,6 +19,36 @@ namespace Ryujinx.Memory.WindowsShared
+ 
+         private readonly MappingTree<ulong> _mappings;
+         private readonly MappingTree<MemoryPermission> _protections;
++
++        // Protection changes only read the mapping tree, so they can run in parallel.
++        private readonly ReaderWriterLockSlim _mappingsLock = new(LockRecursionPolicy.NoRecursion);
++
++        private readonly ref struct MappingsReadScope
++        {
++            private readonly ReaderWriterLockSlim _lock;
++
++            public MappingsReadScope(ReaderWriterLockSlim rwLock)
++            {
++                _lock = rwLock;
++                _lock.EnterReadLock();
++            }
++
++            public void Dispose() => _lock.ExitReadLock();
++        }
++
++        private readonly ref struct MappingsWriteScope
++        {
++            private readonly ReaderWriterLockSlim _lock;
++
++            public MappingsWriteScope(ReaderWriterLockSlim rwLock)
++            {
++                _lock = rwLock;
++                _lock.EnterWriteLock();
++            }
++
++            public void Dispose() => _lock.ExitWriteLock();
++        }
++
+         private readonly ObjectPool<RangeNode<MemoryPermission>> _protectionObjectPool;
+         private readonly nint _partialUnmapStatePtr;
+         private readonly Thread _partialUnmapTrimThread;
+@@ -72,7 +102,7 @@ namespace Ryujinx.Memory.WindowsShared
+         /// <param name="size">Size in bytes of the region to reserve</param>
+         public void ReserveRange(ulong address, ulong size)
+         {
+-            lock (_mappings)
++            using (new MappingsWriteScope(_mappingsLock))
+             {
+                 _mappings.Add(new RangeNode<ulong>().Init(address, address + size, ulong.MaxValue));
+             }
+@@ -93,7 +123,7 @@ namespace Ryujinx.Memory.WindowsShared
+         {
+             ulong endAddress = address + size;
+ 
+-            lock (_mappings)
++            using (new MappingsWriteScope(_mappingsLock))
+             {
+                 RangeNode<ulong> node = _mappings.GetNodeByKey(address);
+                 RangeNode<ulong> successorNode;
+@@ -193,7 +223,7 @@ namespace Ryujinx.Memory.WindowsShared
+ 
+             RangeNode<ulong>[] overlaps = new RangeNode<ulong>[InitialOverlapsSize];
+ 
+-            lock (_mappings)
++            using (new MappingsWriteScope(_mappingsLock))
+             {
+                 int count = _mappings.GetNodes(address, endAddress, ref overlaps);
+ 
+@@ -296,7 +326,7 @@ namespace Ryujinx.Memory.WindowsShared
+             RangeNode<ulong>[] overlaps = new RangeNode<ulong>[InitialOverlapsSize];
+             int count;
+ 
+-            lock (_mappings)
++            using (new MappingsWriteScope(_mappingsLock))
+             {
+                 count = _mappings.GetNodes(startAddress, endAddress, ref overlaps);
+             }
+@@ -307,7 +337,7 @@ namespace Ryujinx.Memory.WindowsShared
+ 
+                 if (IsMapped(overlap.Value))
+                 {
+-                    lock (_mappings)
++                    using (new MappingsWriteScope(_mappingsLock))
+                     {
+                         _mappings.Remove(overlap);
+                         _mappings.Add(new RangeNode<ulong>().Init(overlap.Start, overlap.End, ulong.MaxValue));
+@@ -388,7 +418,7 @@ namespace Ryujinx.Memory.WindowsShared
+             ulong blockEnd = blockAddress + owner.Size;
+             int unmappedCount = 0;
+ 
+-            lock (_mappings)
++            using (new MappingsWriteScope(_mappingsLock))
+             {
+                 RangeNode<ulong> node = _mappings.GetNodeByKey(address);
+ 
+@@ -490,7 +520,7 @@ namespace Ryujinx.Memory.WindowsShared
+ 
+             bool success = true;
+ 
+-            lock (_mappings)
++            using (new MappingsReadScope(_mappingsLock))
+             {
+                 RangeNode<ulong> node = _mappings.GetNodeByKey(reprotectAddress);
+                 RangeNode<ulong> successorNode;
+diff --git a/src/Ryujinx/Input/AvaloniaMouseDriver.cs b/src/Ryujinx/Input/AvaloniaMouseDriver.cs
+index 21d2974..c52f51f 100644
+--- a/src/Ryujinx/Input/AvaloniaMouseDriver.cs
++++ b/src/Ryujinx/Input/AvaloniaMouseDriver.cs
+@@ -112,10 +112,8 @@ namespace Ryujinx.Ava.Input
+                 PressedButtons[button] = true;
+             }
+ 
+-            if (args.Pointer.Type == PointerType.Touch) // mouse position is unchanged for touch events, set touch position
+-            {
+-                CurrentPosition = new Vector2((float)currentPoint.Position.X, (float)currentPoint.Position.Y);
+-            }
++            // The mouse might have been pressed before the last move event was received, so always use the pressed position.
++            CurrentPosition = new Vector2((float)currentPoint.Position.X, (float)currentPoint.Position.Y);
+         }
+ 
+         private void Parent_PointerMovedEvent(object o, PointerEventArgs args)
