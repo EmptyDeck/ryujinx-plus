@@ -1,40 +1,130 @@
 # ryujinx-plus
 
-[한국어](README.ko.md)
+**English** | [한국어](README.ko.md)
 
-Fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18), found by playing games and looking for what is wrong or slow. Unofficial, not connected to the Ryujinx or Ryubing teams.
+Game fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18). **Current work is based on an M1 Mac** (MacBook Air, 8 GB). Unofficial, not connected to the Ryujinx or Ryubing teams.
 
-![Metroid Prime before](screenshots/metroid_black_before.jpg)
-*Metroid Prime Remastered before the fix: Samus and the ship are black. [After](screenshots/metroid_fixed_after.jpg)*
+| | M1 Mac | Windows PC |
+|---|---|---|
+| Machine | MacBook Air M1, 8 GB, macOS 14.6.1, MoltenVK 1.4.2 | i7-8700, GTX 1070, Windows 11, Vulkan |
+| Patch | **coming soon** (not in this repo yet, no final Mac build) | [available](patches/ryujinx-canary-1.4.18.patch), 16 fixes |
+| Highlights | black world in Metroid Prime, Animal Crossing title crash, audio crackling | Layton 17 → 29.8 fps, Sword outdoors 25.7 → 30 fps, Zelda standing 27-28 → 30 fps |
+
+## Before and after (Windows PC)
+
+| Before | After |
+|---|---|
+| ![Metroid Prime before: Samus is black](docs/images/win-metroid-before.jpg) | ![Metroid Prime after: Samus is lit](docs/images/win-metroid-after.jpg) |
+
+*[Metroid Prime Remastered](games/metroid-prime-remastered.md): characters were completely black.*
+
+| Before | After |
+|---|---|
+| ![Scarlet movie before: frozen picture with wrong colors](docs/images/win-scarlet-before.jpg) | ![Scarlet movie after: plays correctly](docs/images/win-scarlet-after.jpg) |
+
+*[Pokémon Scarlet](games/pokemon-scarlet.md): frames of the opening movie, which froze while its colors went on.*
+
+## On the M1 Mac (after the fixes)
+
+| Metroid Prime Remastered | Animal Crossing | Zelda: BOTW |
+|---|---|---|
+| ![Metroid Prime on M1](docs/images/m1-metroid.jpg) | ![Animal Crossing title screen on M1](docs/images/m1-animal-crossing.jpg) | ![Zelda field on M1](docs/images/m1-zelda.jpg) |
+| world was black, now drawn | crashed at this title screen | runs, but see [known issues](#known-issues) |
+
+## Compatibility
+
+**OK** played · **Partial** plays with problems · **Re-check** passed on an earlier Mac build, not yet repeated · `—` not tested
+
+| Game | M1 Mac | Windows PC |
+|---|---|---|
+| [Metroid Prime Remastered](games/metroid-prime-remastered.md) | **OK** 60 fps | **OK** 59.3 fps |
+| Animal Crossing: New Horizons | **OK** ~29 fps | — |
+| [Pokémon Scarlet](games/pokemon-scarlet.md) | **OK** 30 fps (open field not seen) | **OK** 29.8 fps |
+| [Pokémon Sword](games/pokemon-sword.md) | **OK** 29-30 fps | **OK** 30 fps |
+| Pokémon Legends: Arceus | **OK** 29-30 fps (open field not seen) | **OK** 29.8 fps |
+| [Super Mario Party Jamboree](games/super-mario-party-jamboree.md) | **OK** 53-60 fps | **OK** 57.6 fps |
+| Super Mario Maker 2 | **OK** 60 fps | **OK** 59.6 fps |
+| Ace Attorney Investigations Collection | **OK** 60 fps | **OK** 57.7 fps |
+| Apollo Justice: Ace Attorney Trilogy | **OK** 30 fps | **OK** 29.9 fps |
+| Layton's Mystery Journey DX | **OK** 55 fps | **OK** 60 fps |
+| [Zelda: Breath of the Wild](games/zelda-breath-of-the-wild.md) | **Partial** 25-28 fps in the field, Hypervisor off | **OK** 30 fps standing, 28.4-29.6 running |
+| [Nintendo Switch Sports](games/nintendo-switch-sports.md) | **Partial** volleyball 27 fps | **OK** 60 fps (tennis) |
+| [Layton and the New World of Steam](games/layton-new-world-of-steam.md) | **Re-check** 29.9 fps | **OK** 29.8 fps |
+| Super Mario Bros. Wonder | **Re-check** 57.3 fps median, first run | **OK** 59.8 fps |
+| Captain Toad: Treasure Tracker | **Re-check** 60 fps | **OK** 59.8 fps |
+| Kirby and the Forgotten Land | **Re-check** 30 fps median | **OK** 29.8 fps |
+| Phoenix Wright: Ace Attorney Trilogy | **Re-check** 60 fps | **OK** 59.9 fps |
+| Max: The Curse of Brotherhood | **Re-check** 30 fps | **OK** 29.8 fps |
+| Super Mario Odyssey | **Re-check** 60 fps median (avg 50.7, first run) | — |
+| Super Mario 3D World | **Re-check** 60 fps median (avg 55.1) | — |
+| Mario Kart 8 Deluxe | **Re-check** 51 fps avg, first run | — |
+| New Super Mario Bros. U Deluxe | **Re-check** 58.9 fps avg | — |
+| Mario Party Superstars | **Re-check** 60 fps median (avg 55.5, first run) | — |
+| Escape Academy | **Re-check** menus and hub only, 30 fps | — |
+
+Screenshots and notes for the Windows games without a fix of their own: [games/no-patch-needed.md](games/no-patch-needed.md).
 
 ## What was fixed
 
-| Game | Problem | Result |
-|---|---|---|
-| [Layton and the New World of Steam](games/layton-new-world-of-steam.md) | names rejected, 17 fps, flickering, clicks in the wrong place, crash | playable, 29.8 fps |
-| [Zelda: Breath of the Wild](games/zelda-breath-of-the-wild.md) | drops below 30 fps | standing 27-28 → 30 fps, running 24.5-27.9 → 28.4-29.6 |
-| [Metroid Prime Remastered](games/metroid-prime-remastered.md) | characters completely black | correct picture, 59 fps |
-| [Pokémon Scarlet](games/pokemon-scarlet.md) | opening movie freezes with wrong colours | movie plays correctly |
-| [Pokémon Sword](games/pokemon-sword.md) | 25.7 fps outdoors, random crash | 30 fps, crash not seen again |
-| [Super Mario Party Jamboree](games/super-mario-party-jamboree.md) | GPU thread waits on visibility checks | less load: 40% → 25% in one minigame |
-| [Nintendo Switch Sports](games/nintendo-switch-sports.md) | hangs after the first screen, motion sensors not accepted | a whole tennis match at 60 fps |
+**Mac (patch coming soon)**
 
-[Ten more games](games/no-patch-needed.md) were played and needed no fix of their own.
+- Crackling audio
+- Crash with texture arrays
+- Textures that were too tall
+- Geometry shaders now run as compute shaders
+- Vertex shaders that write to storage now run as compute shaders (the black world in Metroid Prime)
+- Wrong types for placeholder vertex attributes
+- Lighting seam in Captain Toad
+- Animal Crossing crash at the title screen (service registered with wrong port ids; this also affects Windows and is not in the patch yet)
+
+**Windows (in the patch)**
+
+| Game it was found in | Problem |
+|---|---|
+| [Layton, New World of Steam](games/layton-new-world-of-steam.md) | names rejected, 17 fps, flickering, clicks in the wrong place, crash |
+| [Zelda: BOTW](games/zelda-breath-of-the-wild.md) | drops below 30 fps |
+| [Metroid Prime Remastered](games/metroid-prime-remastered.md) | black characters |
+| [Pokémon Scarlet](games/pokemon-scarlet.md) | opening movie freezes |
+| [Pokémon Sword](games/pokemon-sword.md) | 25.7 fps outdoors, random crash |
+| [Mario Party Jamboree](games/super-mario-party-jamboree.md) | GPU thread waits on visibility checks |
+| [Switch Sports](games/nintendo-switch-sports.md) | hang after the first screen, motion sensors not accepted |
 
 Most fixes are general and may help other games. Only the click correction is limited to one title.
 
-## Use it
+## Build (Windows)
 
-There is one patch with all changes: [`patches/ryujinx-canary-1.4.18.patch`](patches/ryujinx-canary-1.4.18.patch). See [how to build](docs/BUILD.md) and [how the games were tested](docs/METHOD.md).
+You need Git and the .NET 10 SDK.
 
-No games, keys or firmware are included, and none can be requested here.
+```
+git clone https://git.ryujinx.app/Ryubing/Ryujinx.git
+cd Ryujinx
+git checkout a33bbeead07cfdfed54f5a18f72392c688d8e280
+git apply ../ryujinx-plus/patches/ryujinx-canary-1.4.18.patch
+dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained true -o build
+```
 
-## Not proven yet
+Back up your saves first. More notes: [docs/BUILD.md](docs/BUILD.md). How games were tested: [docs/METHOD.md](docs/METHOD.md).
 
-- Only tested on one PC (GTX 1070, Windows 11, Vulkan). No AMD, Intel, Linux or macOS.
+Mac build steps will follow with the Mac patch.
+
+## Known issues
+
+**M1 Mac**
+
+- Zelda: BOTW still freezes or crashes with "Use Hypervisor" **on**. Turn it off. Being worked on.
+- Switch Sports: far spectators are black, Joy-Con calibration fails.
+- Super Mario Maker 2: a save copied from the Windows test crashes the game at the title screen. A new save works.
+- Metroid Prime: one orange patterned close-up frame was seen once, not reproduced.
+- The Jamboree speed-up does not apply (MoltenVK lacks the needed extension).
+
+**Windows and general**
+
+- Only one Windows PC and one Mac were tested. No AMD, Intel or Linux.
 - The OpenGL parts were compiled but not run.
 - Motion was tested with simulated movement, not with a real Joy-Con.
 - The cause of the Layton flicker is the most likely explanation, not a proven one.
+
+No games, keys or firmware are included, and none can be requested here.
 
 ## License
 

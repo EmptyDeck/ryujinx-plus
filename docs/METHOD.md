@@ -10,4 +10,6 @@ Watch the background load. With another program using the whole CPU, Layton fell
 
 With all fixes together, Layton ran for 30 minutes without a crash and with constant memory use, and Zelda, Metroid Prime, Scarlet and Sword were checked again by eye. The other games were tested with earlier states of the patch and not all repeated.
 
-**Test PC:** Core i7-8700, GeForce GTX 1070 8 GB, 32 GB RAM, Windows 11, Vulkan, firmware 23.5.0. AMD, Intel, Linux and macOS were not tested.
+**Windows PC:** Core i7-8700, GeForce GTX 1070 8 GB, 32 GB RAM, Windows 11, Vulkan, firmware 23.5.0. AMD, Intel and Linux were not tested.
+
+**Mac:** MacBook Air M1, 8 GB, macOS 14.6.1, MoltenVK 1.4.2. Results are in the [README](../README.md#compatibility).

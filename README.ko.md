@@ -1,37 +1,131 @@
 # ryujinx-plus
 
-[English](README.md)
+[English](README.md) | **한국어**
 
-스위치 에뮬레이터 류진스(Ryubing Canary 1.4.18)를 직접 게임하며 찾은 문제를 고친 패치 모음입니다. 비공식이며 Ryujinx·Ryubing 팀과 관계없습니다.
+스위치 에뮬레이터 류진스(Ryubing Canary 1.4.18)의 게임 문제를 고친 모음입니다. **지금 작업은 M1 Mac 기준**(MacBook Air, 8GB)입니다. 비공식이며 Ryujinx·Ryubing 팀과 관계없습니다.
 
-## 게임별로 고친 것
+| | M1 Mac | Windows PC |
+|---|---|---|
+| 기기 | MacBook Air M1, 8 GB, macOS 14.6.1, MoltenVK 1.4.2 | i7-8700, GTX 1070, Windows 11, Vulkan |
+| 패치 | **준비 중** (아직 저장소에 없음, 최종 Mac 빌드 전) | [있음](patches/ryujinx-canary-1.4.18.patch), 수정 16개 |
+| 주요 수정 | 메트로이드 프라임 검은 화면, 동물의 숲 타이틀 튕김, 소리 지직거림 | 레이튼 17 → 29.8fps, 소드 야외 25.7 → 30fps, 젤다 서 있을 때 27~28 → 30fps |
 
-| 게임 | 문제 | 원인 | 고친 방법 | 결과 |
-|---|---|---|---|---|
-| [레이튼 교수와 증기의 신세계](games/layton-new-world-of-steam.md) | 17fps | 52만 칸짜리 텍스처 목록을 바뀔 때마다 전부 다시 만듦 | 바뀐 칸만 갱신 | 29.8fps |
-| | 물체가 한 프레임씩 사라짐 | "이 물체가 보이나?"의 답이 늦어 옛값 0을 읽음(추정) | 답이 오기 전에는 보이는 것으로 처리 | 114장 연속 촬영에서 없음 |
-| | 클릭 위치가 밀림 | 게임이 1280x720 좌표를 1920x1080 화면에 그대로 씀 | 이 게임만 독 모드에서 1.5배 | 정확히 맞음 |
-| | 어떤 이름도 금지어로 나옴 | 새 단어 검사 명령 2개가 없었음 | 명령 추가 | 이름 입력됨 |
-| | 1시간 50분 뒤 튕김 | 설명 정보가 같은 텍스처 2개를 처리 못 함 | 새것으로 교체 | 다시 안 나타남 |
-| [젤다 야생의 숨결](games/zelda-breath-of-the-wild.md) | 30fps 아래로 떨어짐 | 그릴 때마다 버퍼 목록을 처음부터 검색 | 최근 쓴 버퍼를 기억 | 서 있을 때 27~28 → 30fps |
-| [메트로이드 프라임 리마스터](games/metroid-prime-remastered.md) | 사무스와 우주선이 새까맘 | 첫 부분이 빈 조명 텍스처를 통째로 거부 | 일부만 있는 텍스처도 허용 | 정상, 59fps |
-| [포켓몬 스칼렛](games/pokemon-scarlet.md) | 오프닝 영상이 멈추고 색이 섞임 | 두 스레드가 겹치면 "바뀜" 알림이 사라짐 | 확인과 표시를 한 번에 처리 | 정상 재생 |
-| [포켓몬 소드](games/pokemon-sword.md) | 야외 25.7fps | 픽셀 몇 개를 읽으려고 4MB 텍스처를 매번 내려받음 | GPU 안에서 필요한 픽셀만 복사 | 30fps |
-| | 저절로 꺼짐 | 닫힌 네트워크 소켓 오류를 처리 안 함 | 게임에 오류 코드로 전달 | 다시 안 나타남 |
-| [마리오 파티 잼버리](games/super-mario-party-jamboree.md) | GPU 스레드가 자주 멈춰 기다림 | "보이면 그려라"를 CPU가 판단 | 그래픽카드가 직접 판단 | 미니게임 부하 40 → 25% |
-| [스위치 스포츠](games/nintendo-switch-sports.md) | 첫 화면 뒤 멈춤 | 숫자를 0으로 되돌리는 셰이더 명령이 버려짐 | 그 명령을 대신 실행 | 60fps |
-| | 조이콘 보정이 안 끝남 | 센서 시간 간격이 항상 0, 전송도 불규칙 | 실제처럼 5ms마다 전송 | 테니스 한 경기 완료 |
+## 전후 비교 (Windows PC)
 
-[나머지 10개 게임](games/no-patch-needed.md)은 따로 고칠 것 없이 잘 됐습니다. 자세한 원인과 고친 파일은 각 게임 링크에 영어로 적혀 있습니다.
+| 고치기 전 | 고친 뒤 |
+|---|---|
+| ![Metroid Prime before: Samus is black](docs/images/win-metroid-before.jpg) | ![Metroid Prime after: Samus is lit](docs/images/win-metroid-after.jpg) |
 
-## 쓰는 법
+*[메트로이드 프라임 리마스터](games/metroid-prime-remastered.md): 캐릭터가 새까맸습니다.*
 
-전체 수정은 패치 파일 하나입니다: [`patches/ryujinx-canary-1.4.18.patch`](patches/ryujinx-canary-1.4.18.patch). [빌드 방법](docs/BUILD.md)과 [테스트 방법](docs/METHOD.md)을 참고하세요. 게임, 키, 펌웨어는 들어 있지 않습니다.
+| 고치기 전 | 고친 뒤 |
+|---|---|
+| ![Scarlet movie before: frozen picture with wrong colors](docs/images/win-scarlet-before.jpg) | ![Scarlet movie after: plays correctly](docs/images/win-scarlet-after.jpg) |
 
-## 아직 확인 못 한 것
+*[포켓몬 스칼렛](games/pokemon-scarlet.md): 오프닝 영상의 장면들. 그림은 멈추고 색만 계속 바뀌었습니다.*
 
-- PC 한 대(GTX 1070, 윈도우 11, Vulkan)에서만 테스트했습니다.
-- OpenGL 쪽 코드는 실행해 보지 않았습니다.
+## M1 Mac 화면 (고친 뒤)
+
+| 메트로이드 프라임 | 동물의 숲 | 젤다 야생의 숨결 |
+|---|---|---|
+| ![Metroid Prime on M1](docs/images/m1-metroid.jpg) | ![Animal Crossing title screen on M1](docs/images/m1-animal-crossing.jpg) | ![Zelda field on M1](docs/images/m1-zelda.jpg) |
+| 검게 나오던 세계가 보임 | 이 타이틀에서 튕겼음 | 실행됨, [알려진 문제](#알려진-문제) 참고 |
+
+## 게임 호환성
+
+**OK** 플레이 확인 · **일부** 문제 있음 · **재확인** 이전 Mac 빌드에서 통과, 다시 확인 전 · `—` 테스트 안 함
+
+| 게임 | M1 Mac | Windows PC |
+|---|---|---|
+| [Metroid Prime Remastered](games/metroid-prime-remastered.md) | **OK** 60fps | **OK** 59.3fps |
+| Animal Crossing: New Horizons | **OK** ~29fps | — |
+| [Pokémon Scarlet](games/pokemon-scarlet.md) | **OK** 30fps (야외 자유 이동은 미확인) | **OK** 29.8fps |
+| [Pokémon Sword](games/pokemon-sword.md) | **OK** 29-30fps | **OK** 30fps |
+| Pokémon Legends: Arceus | **OK** 29-30fps (야외 자유 이동은 미확인) | **OK** 29.8fps |
+| [Super Mario Party Jamboree](games/super-mario-party-jamboree.md) | **OK** 53-60fps | **OK** 57.6fps |
+| Super Mario Maker 2 | **OK** 60fps | **OK** 59.6fps |
+| Ace Attorney Investigations Collection | **OK** 60fps | **OK** 57.7fps |
+| Apollo Justice: Ace Attorney Trilogy | **OK** 30fps | **OK** 29.9fps |
+| Layton's Mystery Journey DX | **OK** 55fps | **OK** 60fps |
+| [Zelda: Breath of the Wild](games/zelda-breath-of-the-wild.md) | **일부** 필드 25~28fps, Hypervisor 끔 | **OK** 서 있을 때 30fps, 달릴 때 28.4~29.6 |
+| [Nintendo Switch Sports](games/nintendo-switch-sports.md) | **일부** 배구 27fps | **OK** 60fps (테니스) |
+| [Layton and the New World of Steam](games/layton-new-world-of-steam.md) | **재확인** 29.9fps | **OK** 29.8fps |
+| Super Mario Bros. Wonder | **재확인** 57.3fps 중앙값, 첫 실행 | **OK** 59.8fps |
+| Captain Toad: Treasure Tracker | **재확인** 60fps | **OK** 59.8fps |
+| Kirby and the Forgotten Land | **재확인** 30fps 중앙값 | **OK** 29.8fps |
+| Phoenix Wright: Ace Attorney Trilogy | **재확인** 60fps | **OK** 59.9fps |
+| Max: The Curse of Brotherhood | **재확인** 30fps | **OK** 29.8fps |
+| Super Mario Odyssey | **재확인** 60fps 중앙값 (평균 50.7, 첫 실행) | — |
+| Super Mario 3D World | **재확인** 60fps 중앙값 (평균 55.1) | — |
+| Mario Kart 8 Deluxe | **재확인** 51fps 평균, 첫 실행 | — |
+| New Super Mario Bros. U Deluxe | **재확인** 58.9fps 평균 | — |
+| Mario Party Superstars | **재확인** 60fps 중앙값 (평균 55.5, 첫 실행) | — |
+| Escape Academy | **재확인** 메뉴와 허브만, 30fps | — |
+
+따로 고칠 것이 없던 Windows 게임의 화면과 메모: [games/no-patch-needed.md](games/no-patch-needed.md) (영어).
+
+## 고친 것
+
+**Mac (패치 준비 중)**
+
+- 소리 지직거림
+- 텍스처 배열을 쓸 때 튕김
+- 너무 긴(세로) 텍스처 문제
+- 지오메트리 셰이더를 컴퓨트 셰이더로 실행
+- 저장소에 쓰는 버텍스 셰이더를 컴퓨트 셰이더로 실행 (메트로이드 프라임 검은 화면)
+- 빈자리 버텍스 속성의 타입 오류
+- 캡틴 토드의 조명 경계선
+- 동물의 숲 타이틀 화면 튕김 (서비스가 잘못된 포트 번호로 등록됨. Windows에도 해당하며 아직 패치에 없음)
+
+**Windows (패치에 포함)**
+
+| 발견한 게임 | 문제 |
+|---|---|
+| [레이튼 교수와 증기의 신세계](games/layton-new-world-of-steam.md) | 이름 거부, 17fps, 깜빡임, 클릭 위치 밀림, 튕김 |
+| [젤다 야생의 숨결](games/zelda-breath-of-the-wild.md) | 30fps 아래로 떨어짐 |
+| [메트로이드 프라임 리마스터](games/metroid-prime-remastered.md) | 검은 캐릭터 |
+| [포켓몬 스칼렛](games/pokemon-scarlet.md) | 오프닝 영상 멈춤 |
+| [포켓몬 소드](games/pokemon-sword.md) | 야외 25.7fps, 저절로 꺼짐 |
+| [마리오 파티 잼버리](games/super-mario-party-jamboree.md) | GPU 스레드가 "보이는지" 확인을 기다림 |
+| [스위치 스포츠](games/nintendo-switch-sports.md) | 첫 화면 뒤 멈춤, 모션 센서 인식 안 됨 |
+
+원인과 고친 방법: [docs/FIXES.ko.md](docs/FIXES.ko.md). 대부분은 일반적인 수정이고, 클릭 위치 보정만 한 게임에 적용됩니다.
+
+## 빌드 (Windows)
+
+Git과 .NET 10 SDK가 필요합니다.
+
+```
+git clone https://git.ryujinx.app/Ryubing/Ryujinx.git
+cd Ryujinx
+git checkout a33bbeead07cfdfed54f5a18f72392c688d8e280
+git apply ../ryujinx-plus/patches/ryujinx-canary-1.4.18.patch
+dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained true -o build
+```
+
+먼저 세이브를 백업하세요. 자세한 내용: [docs/BUILD.md](docs/BUILD.md), 테스트 방법: [docs/METHOD.md](docs/METHOD.md) (영어).
+
+Mac 빌드 방법은 Mac 패치와 함께 올립니다.
+
+## 알려진 문제
+
+**M1 Mac**
+
+- 젤다 야생의 숨결: "Use Hypervisor"를 **켜면** 아직 멈추거나 튕깁니다. 꺼 주세요. 작업 중입니다.
+- 스위치 스포츠: 멀리 있는 관중이 검게 나오고, 조이콘 보정에 실패합니다.
+- 마리오 메이커 2: Windows 테스트에서 복사한 세이브는 타이틀에서 튕깁니다. 새 세이브는 정상입니다.
+- 메트로이드 프라임: 주황색 무늬의 근접 화면이 한 번 나왔고 다시 나오지 않았습니다.
+- 잼버리 속도 개선은 적용되지 않습니다 (MoltenVK에 필요한 확장이 없음).
+
+**Windows 및 공통**
+
+- Windows PC 한 대와 Mac 한 대에서만 테스트했습니다. AMD, Intel, Linux는 확인하지 않았습니다.
+- OpenGL 쪽 코드는 컴파일만 하고 실행하지 않았습니다.
 - 모션은 실제 조이콘이 아니라 흉내 낸 움직임으로 테스트했습니다.
+- 레이튼 깜빡임의 원인은 가장 유력한 설명이며 증명된 것은 아닙니다.
 
-라이선스는 류진스와 같은 MIT입니다.
+게임, 키, 펌웨어는 들어 있지 않으며 여기서 요청할 수 없습니다.
+
+## 라이선스
+
+류진스와 같은 MIT입니다. [LICENSE.txt](LICENSE.txt). 게임 화면의 권리는 각 소유자에게 있으며 테스트 결과를 보여 주는 용도입니다.
