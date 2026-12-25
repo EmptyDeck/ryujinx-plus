@@ -17,6 +17,8 @@ You need the **official Ryujinx Canary 1.4.18** ([download](https://git.ryujinx.
 - **Windows x64:** extract the zip, double-click `Patch.bat`, choose your `Ryujinx.exe`. Undo with `Restore.bat`.
 - **Apple Silicon Mac:** in Terminal type `bash `, drag in `patch.sh`, press Enter, choose your `Ryujinx.app`. Undo by adding `--restore`.
 
+**[Step-by-step guide and troubleshooting](docs/INSTALL.md)**
+
 The patcher checks the version first, keeps the original, and changes nothing if a check fails. It does not touch games, keys or saves. Other versions are refused. The patched version does not update itself.
 
 ## Before and after (Windows PC)
