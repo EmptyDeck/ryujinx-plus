@@ -7,7 +7,7 @@
 | | M1 Mac | Windows PC |
 |---|---|---|
 | 기기 | MacBook Air M1, 8 GB, macOS 14.6.1, MoltenVK 1.4.2 | i7-8700, GTX 1070, Windows 11, Vulkan |
-| 패치 | **준비 중** (아직 저장소에 없음, 최종 Mac 빌드 전) | [있음](patches/ryujinx-canary-1.4.18.patch), 수정 16개 |
+| 패치 | [같은 패치](patches/ryujinx-canary-1.4.18.patch) | [있음](patches/ryujinx-canary-1.4.18.patch) |
 | 주요 수정 | 메트로이드 프라임 검은 화면, 동물의 숲 타이틀 튕김, 소리 지직거림 | 레이튼 17 → 29.8fps, 소드 야외 25.7 → 30fps, 젤다 서 있을 때 27~28 → 30fps |
 
 ## 전후 비교 (Windows PC)
@@ -38,7 +38,7 @@
 | 게임 | M1 Mac | Windows PC |
 |---|---|---|
 | [Metroid Prime Remastered](games/metroid-prime-remastered.md) | **OK** 60fps | **OK** 59.3fps |
-| Animal Crossing: New Horizons | **OK** ~29fps | — |
+| Animal Crossing: New Horizons | **OK** ~29fps | **OK** 30fps |
 | [Pokémon Scarlet](games/pokemon-scarlet.md) | **OK** 30fps (야외 자유 이동은 미확인) | **OK** 29.8fps |
 | [Pokémon Sword](games/pokemon-sword.md) | **OK** 29-30fps | **OK** 30fps |
 | Pokémon Legends: Arceus | **OK** 29-30fps (야외 자유 이동은 미확인) | **OK** 29.8fps |
@@ -55,18 +55,18 @@
 | Kirby and the Forgotten Land | **재확인** 30fps 중앙값 | **OK** 29.8fps |
 | Phoenix Wright: Ace Attorney Trilogy | **재확인** 60fps | **OK** 59.9fps |
 | Max: The Curse of Brotherhood | **재확인** 30fps | **OK** 29.8fps |
-| Super Mario Odyssey | **재확인** 60fps 중앙값 (평균 50.7, 첫 실행) | — |
-| Super Mario 3D World | **재확인** 60fps 중앙값 (평균 55.1) | — |
-| Mario Kart 8 Deluxe | **재확인** 51fps 평균, 첫 실행 | — |
-| New Super Mario Bros. U Deluxe | **재확인** 58.9fps 평균 | — |
-| Mario Party Superstars | **재확인** 60fps 중앙값 (평균 55.5, 첫 실행) | — |
-| Escape Academy | **재확인** 메뉴와 허브만, 30fps | — |
+| Super Mario Odyssey | **OK** 60fps (2인) | **OK** 60fps (2인) |
+| Super Mario 3D World | **OK** 60fps (2인) | **OK** 60fps (2인) |
+| Mario Kart 8 Deluxe | **OK** 60fps (2인) | **OK** 60fps (2인) |
+| New Super Mario Bros. U Deluxe | **OK** 60fps (2인) | **OK** 60fps (2인) |
+| Mario Party Superstars | **OK** 60fps (2인) | **OK** 60fps (2인) |
+| Escape Academy | **OK** 30fps (2인) | **OK** 25-28fps (2인) |
 
 따로 고칠 것이 없던 Windows 게임의 화면과 메모: [games/no-patch-needed.md](games/no-patch-needed.md) (영어).
 
 ## 고친 것
 
-**Mac (패치 준비 중)**
+**Mac에서 찾은 것 (패치에 포함)**
 
 - 소리 지직거림
 - 텍스처 배열을 쓸 때 튕김
@@ -75,7 +75,7 @@
 - 저장소에 쓰는 버텍스 셰이더를 컴퓨트 셰이더로 실행 (메트로이드 프라임 검은 화면)
 - 빈자리 버텍스 속성의 타입 오류
 - 캡틴 토드의 조명 경계선
-- 동물의 숲 타이틀 화면 튕김 (서비스가 잘못된 포트 번호로 등록됨. Windows에도 해당하며 아직 패치에 없음)
+- 동물의 숲 타이틀 화면 튕김 (서비스가 잘못된 포트 번호로 등록됨. Windows에도 해당)
 
 **Windows (패치에 포함)**
 
@@ -88,6 +88,8 @@
 | [포켓몬 소드](games/pokemon-sword.md) | 야외 25.7fps, 저절로 꺼짐 |
 | [마리오 파티 잼버리](games/super-mario-party-jamboree.md) | GPU 스레드가 "보이는지" 확인을 기다림 |
 | [스위치 스포츠](games/nintendo-switch-sports.md) | 첫 화면 뒤 멈춤, 모션 센서 인식 안 됨 |
+| 마리오 파티 슈퍼스타즈 | 보드에서 약 21fps: 그릴 때마다 텍스처 목록 전체를 검사 |
+| 스위치 스포츠, 마리오 파티 잼버리 | "사용자 추가"가 안 되고, 2P 사용자를 고를 때 튕길 수 있음 |
 
 원인과 고친 방법: [docs/FIXES.ko.md](docs/FIXES.ko.md). 대부분은 일반적인 수정이고, 클릭 위치 보정만 한 게임에 적용됩니다.
 
@@ -105,7 +107,7 @@ dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained
 
 먼저 세이브를 백업하세요. 자세한 내용: [docs/BUILD.md](docs/BUILD.md), 테스트 방법: [docs/METHOD.md](docs/METHOD.md) (영어).
 
-Mac 빌드 방법은 Mac 패치와 함께 올립니다.
+Apple Silicon Mac은 `-r osx-arm64`로 빌드하고, Ryujinx entitlements로 다시 서명해야 합니다(ad hoc 서명이면 충분). 업데이트 뒤 게임을 처음 켜면 셰이더를 다시 만드느라 1분쯤 걸릴 수 있습니다.
 
 ## 알려진 문제
 

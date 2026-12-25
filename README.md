@@ -7,7 +7,7 @@ Game fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18). **Current wo
 | | M1 Mac | Windows PC |
 |---|---|---|
 | Machine | MacBook Air M1, 8 GB, macOS 14.6.1, MoltenVK 1.4.2 | i7-8700, GTX 1070, Windows 11, Vulkan |
-| Patch | **coming soon** (not in this repo yet, no final Mac build) | [available](patches/ryujinx-canary-1.4.18.patch), 16 fixes |
+| Patch | [same patch](patches/ryujinx-canary-1.4.18.patch) | [available](patches/ryujinx-canary-1.4.18.patch) |
 | Highlights | black world in Metroid Prime, Animal Crossing title crash, audio crackling | Layton 17 → 29.8 fps, Sword outdoors 25.7 → 30 fps, Zelda standing 27-28 → 30 fps |
 
 ## Before and after (Windows PC)
@@ -38,7 +38,7 @@ Game fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18). **Current wo
 | Game | M1 Mac | Windows PC |
 |---|---|---|
 | [Metroid Prime Remastered](games/metroid-prime-remastered.md) | **OK** 60 fps | **OK** 59.3 fps |
-| Animal Crossing: New Horizons | **OK** ~29 fps | — |
+| Animal Crossing: New Horizons | **OK** ~29 fps | **OK** 30 fps |
 | [Pokémon Scarlet](games/pokemon-scarlet.md) | **OK** 30 fps (open field not seen) | **OK** 29.8 fps |
 | [Pokémon Sword](games/pokemon-sword.md) | **OK** 29-30 fps | **OK** 30 fps |
 | Pokémon Legends: Arceus | **OK** 29-30 fps (open field not seen) | **OK** 29.8 fps |
@@ -55,18 +55,18 @@ Game fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18). **Current wo
 | Kirby and the Forgotten Land | **Re-check** 30 fps median | **OK** 29.8 fps |
 | Phoenix Wright: Ace Attorney Trilogy | **Re-check** 60 fps | **OK** 59.9 fps |
 | Max: The Curse of Brotherhood | **Re-check** 30 fps | **OK** 29.8 fps |
-| Super Mario Odyssey | **Re-check** 60 fps median (avg 50.7, first run) | — |
-| Super Mario 3D World | **Re-check** 60 fps median (avg 55.1) | — |
-| Mario Kart 8 Deluxe | **Re-check** 51 fps avg, first run | — |
-| New Super Mario Bros. U Deluxe | **Re-check** 58.9 fps avg | — |
-| Mario Party Superstars | **Re-check** 60 fps median (avg 55.5, first run) | — |
-| Escape Academy | **Re-check** menus and hub only, 30 fps | — |
+| Super Mario Odyssey | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| Super Mario 3D World | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| Mario Kart 8 Deluxe | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| New Super Mario Bros. U Deluxe | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| Mario Party Superstars | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| Escape Academy | **OK** 30 fps (two players) | **OK** 25-28 fps (two players) |
 
 Screenshots and notes for the Windows games without a fix of their own: [games/no-patch-needed.md](games/no-patch-needed.md).
 
 ## What was fixed
 
-**Mac (patch coming soon)**
+**Found on the Mac (in the patch)**
 
 - Crackling audio
 - Crash with texture arrays
@@ -75,7 +75,7 @@ Screenshots and notes for the Windows games without a fix of their own: [games/n
 - Vertex shaders that write to storage now run as compute shaders (the black world in Metroid Prime)
 - Wrong types for placeholder vertex attributes
 - Lighting seam in Captain Toad
-- Animal Crossing crash at the title screen (service registered with wrong port ids; this also affects Windows and is not in the patch yet)
+- Animal Crossing crash at the title screen (service registered with wrong port ids; this also affects Windows)
 
 **Windows (in the patch)**
 
@@ -88,6 +88,8 @@ Screenshots and notes for the Windows games without a fix of their own: [games/n
 | [Pokémon Sword](games/pokemon-sword.md) | 25.7 fps outdoors, random crash |
 | [Mario Party Jamboree](games/super-mario-party-jamboree.md) | GPU thread waits on visibility checks |
 | [Switch Sports](games/nintendo-switch-sports.md) | hang after the first screen, motion sensors not accepted |
+| Mario Party Superstars | about 21 fps on a board: every draw checked the whole texture array |
+| Switch Sports, Mario Party Jamboree | "Add User" did nothing useful, choosing a user for player 2 could crash |
 
 Most fixes are general and may help other games. Only the click correction is limited to one title.
 
@@ -105,7 +107,7 @@ dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained
 
 Back up your saves first. More notes: [docs/BUILD.md](docs/BUILD.md). How games were tested: [docs/METHOD.md](docs/METHOD.md).
 
-Mac build steps will follow with the Mac patch.
+For an Apple Silicon Mac use `-r osx-arm64`. The app must be signed again with the Ryujinx entitlements (ad hoc is enough). The first start of a game after an update rebuilds its shaders and can take a minute.
 
 ## Known issues
 
