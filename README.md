@@ -70,8 +70,10 @@ The patcher checks the version first, keeps the original, and changes nothing if
 | Super Mario 3D World | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
 | Mario Kart 8 Deluxe | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
 | New Super Mario Bros. U Deluxe | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
-| Mario Party Superstars | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
+| [Mario Party Superstars](games/mario-party-superstars.md) | **OK** 60 fps (two players) | **OK** 60 fps (two players) |
 | Escape Academy | **OK** 30 fps (two players) | **OK** 25-28 fps (two players) |
+
+Two players on one screen: [games/two-players.md](games/two-players.md).
 
 Screenshots and notes for the Windows games without a fix of their own: [games/no-patch-needed.md](games/no-patch-needed.md).
 
@@ -99,8 +101,8 @@ Screenshots and notes for the Windows games without a fix of their own: [games/n
 | [Pokémon Sword](games/pokemon-sword.md) | 25.7 fps outdoors, random crash |
 | [Mario Party Jamboree](games/super-mario-party-jamboree.md) | GPU thread waits on visibility checks |
 | [Switch Sports](games/nintendo-switch-sports.md) | hang after the first screen, motion sensors not accepted |
-| Mario Party Superstars | about 21 fps on a board: every draw checked the whole texture array |
-| Switch Sports, Mario Party Jamboree | "Add User" did nothing useful, choosing a user for player 2 could crash |
+| [Mario Party Superstars](games/mario-party-superstars.md) | about 21 fps on a board: every draw checked the whole texture array |
+| [Switch Sports, Mario Party Jamboree](games/two-players.md) | "Add User" did nothing useful, choosing a user for player 2 could crash |
 
 Most fixes are general and may help other games. Only the click correction is limited to one title.
 
@@ -119,6 +121,10 @@ dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained
 Back up your saves first. More notes: [docs/BUILD.md](docs/BUILD.md). How games were tested: [docs/METHOD.md](docs/METHOD.md).
 
 For an Apple Silicon Mac use `-r osx-arm64`. The app must be signed again with the Ryujinx entitlements (ad hoc is enough). The first start of a game after an update rebuilds its shaders and can take a minute.
+
+## Report a problem
+
+[Open an issue](../../issues/new/choose). English and Korean are fine.
 
 ## Known issues
 

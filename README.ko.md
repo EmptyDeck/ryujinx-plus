@@ -75,6 +75,8 @@
 
 따로 고칠 것이 없던 Windows 게임의 화면과 메모: [games/no-patch-needed.md](games/no-patch-needed.md) (영어).
 
+한 화면 2인 플레이 결과: [games/two-players.md](games/two-players.md) (영어)
+
 ## 고친 것
 
 **Mac에서 찾은 것 (패치에 포함)**
@@ -99,7 +101,7 @@
 | [포켓몬 소드](games/pokemon-sword.md) | 야외 25.7fps, 저절로 꺼짐 |
 | [마리오 파티 잼버리](games/super-mario-party-jamboree.md) | GPU 스레드가 "보이는지" 확인을 기다림 |
 | [스위치 스포츠](games/nintendo-switch-sports.md) | 첫 화면 뒤 멈춤, 모션 센서 인식 안 됨 |
-| 마리오 파티 슈퍼스타즈 | 보드에서 약 21fps: 그릴 때마다 텍스처 목록 전체를 검사 |
+| [마리오 파티 슈퍼스타즈](games/mario-party-superstars.md) | 보드에서 약 21fps: 그릴 때마다 텍스처 목록 전체를 검사 |
 | 스위치 스포츠, 마리오 파티 잼버리 | "사용자 추가"가 안 되고, 2P 사용자를 고를 때 튕길 수 있음 |
 
 원인과 고친 방법: [docs/FIXES.ko.md](docs/FIXES.ko.md). 대부분은 일반적인 수정이고, 클릭 위치 보정만 한 게임에 적용됩니다.
@@ -119,6 +121,10 @@ dotnet publish src/Ryujinx/Ryujinx.csproj -c Release -r win-x64 --self-contained
 먼저 세이브를 백업하세요. 자세한 내용: [docs/BUILD.md](docs/BUILD.md), 테스트 방법: [docs/METHOD.md](docs/METHOD.md) (영어).
 
 Apple Silicon Mac은 `-r osx-arm64`로 빌드하고, Ryujinx entitlements로 다시 서명해야 합니다(ad hoc 서명이면 충분). 업데이트 뒤 게임을 처음 켜면 셰이더를 다시 만드느라 1분쯤 걸릴 수 있습니다.
+
+## 문제 신고
+
+[여기서 신고](../../issues/new/choose)할 수 있습니다. 한국어로 써도 됩니다.
 
 ## 알려진 문제
 

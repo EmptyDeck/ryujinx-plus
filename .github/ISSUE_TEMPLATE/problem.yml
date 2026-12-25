@@ -1,0 +1,47 @@
+name: Problem report / 문제 신고
+description: A game or the patcher does not work / 게임이나 패치 프로그램에 문제가 있을 때
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not post games, keys, firmware or links to them. / 게임, 키, 펌웨어나 그 링크는 올리지 마세요.
+  - type: dropdown
+    id: where
+    attributes:
+      label: What has the problem? / 어디에 문제가 있나요?
+      options:
+        - A game / 게임
+        - The patcher / 패치 프로그램
+    validations: {required: true}
+  - type: input
+    id: computer
+    attributes:
+      label: Computer / 컴퓨터
+      description: System, processor, graphics card, memory / 운영체제, CPU, 그래픽카드, 메모리
+      placeholder: Windows 11, i7-8700, GTX 1070, 16 GB
+    validations: {required: true}
+  - type: input
+    id: game
+    attributes:
+      label: Game and its version / 게임 이름과 버전
+      placeholder: Mario Kart 8 Deluxe 3.0.3
+  - type: dropdown
+    id: official
+    attributes:
+      label: Does it also happen without the patch? / 패치하지 않은 공식 버전에서도 생기나요?
+      options:
+        - "Yes / 예"
+        - "No / 아니요"
+        - Not checked / 확인 안 함
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and how do you get there? / 어떤 문제이고, 어떻게 하면 생기나요?
+    validations: {required: true}
+  - type: textarea
+    id: log
+    attributes:
+      label: Log or picture / 로그나 사진
+      description: "Ryujinx: File > Open Logs Folder. The log can contain your folder names, so look through it first. / 로그에 폴더 이름이 들어 있을 수 있으니 먼저 확인하세요."
