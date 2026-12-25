@@ -10,6 +10,15 @@
 | 패치 | [같은 패치](patches/ryujinx-canary-1.4.18.patch) | [있음](patches/ryujinx-canary-1.4.18.patch) |
 | 주요 수정 | 메트로이드 프라임 검은 화면, 동물의 숲 타이틀 튕김, 소리 지직거림 | 레이튼 17 → 29.8fps, 소드 야외 25.7 → 30fps, 젤다 서 있을 때 27~28 → 30fps |
 
+## 설치 (빌드 필요 없음)
+
+**공식 류진스 카나리 1.4.18**이 있어야 합니다([받기](https://git.ryujinx.app/Ryubing/Canary/releases/tag/1.4.18)). 패치 프로그램은 [Releases](../../releases)에서 받습니다.
+
+- **Windows x64:** zip을 풀고 `Patch.bat`을 더블클릭한 뒤 자기 `Ryujinx.exe`를 고릅니다. 되돌리기는 `Restore.bat`입니다.
+- **애플 실리콘 맥:** 터미널에 `bash `를 치고 `patch.sh`를 끌어다 놓은 뒤 Enter를 누르고 자기 `Ryujinx.app`을 고릅니다. 뒤에 `--restore`를 붙이면 되돌립니다.
+
+먼저 버전을 확인하고 원본을 남겨 두며, 확인에 실패하면 아무것도 바꾸지 않습니다. 게임, 키, 세이브는 건드리지 않습니다. 다른 버전에는 적용되지 않습니다. 패치한 버전은 자동 업데이트되지 않습니다.
+
 ## 전후 비교 (Windows PC)
 
 | 고치기 전 | 고친 뒤 |
@@ -93,7 +102,7 @@
 
 원인과 고친 방법: [docs/FIXES.ko.md](docs/FIXES.ko.md). 대부분은 일반적인 수정이고, 클릭 위치 보정만 한 게임에 적용됩니다.
 
-## 빌드 (Windows)
+## 직접 빌드하기 (Windows)
 
 Git과 .NET 10 SDK가 필요합니다.
 

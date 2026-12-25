@@ -10,6 +10,15 @@ Game fixes for the Switch emulator Ryujinx (Ryubing Canary 1.4.18). **Current wo
 | Patch | [same patch](patches/ryujinx-canary-1.4.18.patch) | [available](patches/ryujinx-canary-1.4.18.patch) |
 | Highlights | black world in Metroid Prime, Animal Crossing title crash, audio crackling | Layton 17 → 29.8 fps, Sword outdoors 25.7 → 30 fps, Zelda standing 27-28 → 30 fps |
 
+## Install (no build needed)
+
+You need the **official Ryujinx Canary 1.4.18** ([download](https://git.ryujinx.app/Ryubing/Canary/releases/tag/1.4.18)). Get the patcher from [Releases](../../releases).
+
+- **Windows x64:** extract the zip, double-click `Patch.bat`, choose your `Ryujinx.exe`. Undo with `Restore.bat`.
+- **Apple Silicon Mac:** in Terminal type `bash `, drag in `patch.sh`, press Enter, choose your `Ryujinx.app`. Undo by adding `--restore`.
+
+The patcher checks the version first, keeps the original, and changes nothing if a check fails. It does not touch games, keys or saves. Other versions are refused. The patched version does not update itself.
+
 ## Before and after (Windows PC)
 
 | Before | After |
@@ -93,7 +102,7 @@ Screenshots and notes for the Windows games without a fix of their own: [games/n
 
 Most fixes are general and may help other games. Only the click correction is limited to one title.
 
-## Build (Windows)
+## Build it yourself (Windows)
 
 You need Git and the .NET 10 SDK.
 
